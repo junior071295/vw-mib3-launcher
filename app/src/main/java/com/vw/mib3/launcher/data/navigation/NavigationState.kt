@@ -1,5 +1,7 @@
 package com.vw.mib3.launcher.data.navigation
 
+import android.graphics.Bitmap
+
 enum class ManeuverDirection {
     STRAIGHT,
     TURN_LEFT,
@@ -12,13 +14,19 @@ enum class ManeuverDirection {
     ARRIVE
 }
 
+/**
+ * Live turn-by-turn navigation state fed by MediaNotificationListener.
+ * When no active navigation route exists, `hasActiveRoute` is false so the UI shows
+ * a clean "Sin ruta activa" state with quick-launch shortcuts instead of fake mock data.
+ */
 data class NavigationState(
-    val isLiveRoute: Boolean = false,
-    val sourceApp: String = "Clúster Demo",
-    val distanceText: String = "En 250 m",
-    val streetInstruction: String = "Incorpórese a Av. Universidad",
-    val etaText: String = "14:35",
-    val remainingTimeText: String = "12 min",
-    val destinationText: String = "Centro Histórico",
-    val maneuver: ManeuverDirection = ManeuverDirection.SLIGHT_RIGHT
+    val hasActiveRoute: Boolean = false,
+    val sourceApp: String = "",
+    val distanceText: String = "",
+    val streetInstruction: String = "",
+    val etaText: String = "",
+    val remainingTimeText: String = "",
+    val destinationText: String = "",
+    val maneuver: ManeuverDirection = ManeuverDirection.STRAIGHT,
+    val maneuverBitmap: Bitmap? = null
 )

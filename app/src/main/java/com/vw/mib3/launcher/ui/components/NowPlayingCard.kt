@@ -20,12 +20,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BluetoothAudio
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,9 +36,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,29 +48,31 @@ import com.vw.mib3.launcher.data.media.NowPlayingState
 import com.vw.mib3.launcher.ui.theme.VwColors
 
 /**
- * Bottom-Right "AHORA SUENA" Card:
- * - Header "AHORA SUENA" in pure white
- * - Left: Square album artwork container (supports cached silent looping MP4 via Media3/ExoPlayer
- *   or static Bitmap artwork from MediaSession)
- * - Right: Track title, artist, large pure white transport controls (Prev / Play-Pause / Next),
- *   red progress bar (#E50914), and connected source label at bottom.
+ * Bottom-Right "AHORA SUENA" Card matching the VW MIB3 reference screenshot:
+ * - Crisp white "AHORA SUENA" title at top left
+ * - Left: Square album artwork container (Media3/ExoPlayer looping MP4 if cached, or static Bitmap)
+ * - Right: Centered track title & artist, clean large pure-white transport controls (Prev / Play-Pause / Next)
+ *   without boxy frames, thin red progress bar below
+ * - Footer: Connected source label (ZLink / Android Auto / CarPlay / Spotify / etc.)
  */
 @Composable
 fun NowPlayingCard(
     nowPlaying: NowPlayingState,
+    notificationAccessGranted: Boolean,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     MibPanel(
         modifier = modifier,
-        borderColor = if (nowPlaying.isPlaying) VwColors.GtiRed.copy(alpha = 0.75f) else VwColors.MetallicBorder
+        borderColor = if (nowPlaying.isPlaying) VwColors.GtiRed.copy(alpha = 0.72f) else VwColors.MetallicBorder
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // Header
@@ -77,25 +81,17 @@ fun NowPlayingCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .background(if (nowPlaying.isPlaying) VwColors.GtiRed else VwColors.TextMuted)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "AHORA SUENA",
-                        color = VwColors.PureWhite,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.6.sp
-                    )
-                }
+                Text(
+                    text = "AHORA SUENA",
+                    color = VwColors.PureWhite,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.0.sp
+                )
 
                 if (nowPlaying.animatedArtworkPath != null) {
                     Text(
-                        text = "MOTION HD",
+                        text = "MOTION",
                         color = VwColors.GtiRed,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -104,9 +100,9 @@ fun NowPlayingCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // Main Row: Square Artwork (Left) + Metadata & Controls (Right)
+            // Body: Square Artwork (Left) + Centered Track Info, Large Pure White Controls & Red Bar (Right)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -121,7 +117,7 @@ fun NowPlayingCard(
                         .clip(RoundedCornerShape(6.dp))
                         .background(
                             Brush.linearGradient(
-                                listOf(VwColors.GraphiteActive, VwColors.DeepBlack)
+                                listOf(Color(0xFF1F2227), Color(0xFF0A0A0A))
                             )
                         )
                         .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(6.dp)),
@@ -149,79 +145,80 @@ fun NowPlayingCard(
                         }
 
                         else -> {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.MusicNote,
-                                    contentDescription = null,
-                                    tint = VwColors.GtiRed,
-                                    modifier = Modifier.size(44.dp)
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "MIB3 AUDIO",
-                                    color = VwColors.TextMuted,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.2.sp
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Default.MusicNote,
+                                contentDescription = null,
+                                tint = VwColors.GtiRed.copy(alpha = 0.85f),
+                                modifier = Modifier.size(44.dp)
+                            )
                         }
                     }
                 }
 
                 Spacer(modifier = Modifier.width(18.dp))
 
-                // Right Column: Title, Artist, Large White Transport Controls, Red Progress, Source
+                // Right Column: Centered Title & Artist, Pure White Controls, Red Progress Bar
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text(
                             text = nowPlaying.title,
                             color = VwColors.PureWhite,
                             fontSize = 21.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = nowPlaying.artist,
                             color = VwColors.TextSecondary,
                             fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.Normal,
+                            textAlign = TextAlign.Center,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
 
-                    // Large Pure White Transport Controls (Prev, Play/Pause, Next)
+                    // Large Clean Pure-White Transport Controls (matching reference screenshot)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TransportButton(
-                            onClick = onPrevious,
-                            isPrimary = false
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onPrevious),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.SkipPrevious,
+                                imageVector = Icons.Default.FastRewind,
                                 contentDescription = "Anterior",
                                 tint = VwColors.PureWhite,
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.size(38.dp)
                             )
                         }
 
-                        TransportButton(
-                            onClick = onPlayPause,
-                            isPrimary = true
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onPlayPause),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = if (nowPlaying.isPlaying) {
@@ -231,114 +228,93 @@ fun NowPlayingCard(
                                 },
                                 contentDescription = if (nowPlaying.isPlaying) "Pausar" else "Reproducir",
                                 tint = VwColors.PureWhite,
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(46.dp)
                             )
                         }
 
-                        TransportButton(
-                            onClick = onNext,
-                            isPrimary = false
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onNext),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.SkipNext,
+                                imageVector = Icons.Default.FastForward,
                                 contentDescription = "Siguiente",
                                 tint = VwColors.PureWhite,
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.size(38.dp)
                             )
                         }
                     }
 
-                    // Red Progress Bar + Bottom Source Tag
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Canvas(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                        ) {
-                            val r = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                    // Thin Red Progress Bar
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                    ) {
+                        val r = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                        drawRoundRect(
+                            color = Color(0xFF2E3035),
+                            size = size,
+                            cornerRadius = r
+                        )
+                        val fillW = size.width * nowPlaying.progress
+                        if (fillW > 0f) {
                             drawRoundRect(
-                                color = VwColors.MetallicBorder,
-                                size = size,
+                                color = VwColors.GtiRed,
+                                size = Size(fillW, size.height),
                                 cornerRadius = r
-                            )
-                            val fillW = size.width * nowPlaying.progress
-                            if (fillW > 0f) {
-                                drawRoundRect(
-                                    color = VwColors.GtiRed,
-                                    size = Size(fillW, size.height),
-                                    cornerRadius = r
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.BluetoothAudio,
-                                    contentDescription = null,
-                                    tint = VwColors.GtiRed,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = nowPlaying.sourceLabel,
-                                    color = VwColors.TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            Text(
-                                text = "${formatDuration(nowPlaying.positionMs)} / ${formatDuration(nowPlaying.durationMs)}",
-                                color = VwColors.TextMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Footer: Source label (or permission prompt if Notification Listener isn't granted yet)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Smartphone,
+                        contentDescription = null,
+                        tint = VwColors.TextMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (nowPlaying.hasActiveSession) {
+                            "Conectado vía ${nowPlaying.sourceLabel}"
+                        } else {
+                            nowPlaying.sourceLabel
+                        },
+                        color = VwColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (!notificationAccessGranted) {
+                    Text(
+                        text = "Habilitar permiso",
+                        color = VwColors.GtiRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable(onClick = onOpenNotificationSettings)
+                    )
+                }
+            }
         }
     }
-}
-
-@Composable
-private fun TransportButton(
-    onClick: () -> Unit,
-    isPrimary: Boolean,
-    content: @Composable () -> Unit
-) {
-    val size = if (isPrimary) 56.dp else 48.dp
-    val shape = RoundedCornerShape(6.dp)
-    Box(
-        modifier = Modifier
-            .size(size)
-            .clip(shape)
-            .background(if (isPrimary) VwColors.GraphiteActive else VwColors.DeepBlack.copy(alpha = 0.7f))
-            .border(
-                width = 1.dp,
-                color = if (isPrimary) VwColors.GtiRed else VwColors.MetallicBorder,
-                shape = shape
-            )
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        content()
-    }
-}
-
-private fun formatDuration(ms: Long): String {
-    if (ms <= 0L) return "0:00"
-    val totalSec = ms / 1000L
-    val minutes = totalSec / 60L
-    val seconds = totalSec % 60L
-    return "%d:%02d".format(minutes, seconds)
 }

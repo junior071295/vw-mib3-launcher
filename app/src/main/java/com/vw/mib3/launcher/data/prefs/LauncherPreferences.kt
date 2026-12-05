@@ -17,11 +17,12 @@ data class LauncherSettings(
     val serverBaseUrl: String = DEFAULT_SERVER_URL,
     val baseOdometerKm: Double = DEFAULT_BASE_ODOMETER_KM,
     val accumulatedOdometerKm: Double = DEFAULT_BASE_ODOMETER_KM,
-    val simulatorEnabled: Boolean = false
+    val tripOdometerKm: Double = 0.0,
+    val isSimulatorEnabled: Boolean = false
 ) {
     companion object {
         const val DEFAULT_SERVER_URL = "http://192.168.1.100:8080/"
-        const val DEFAULT_BASE_ODOMETER_KM = 48200.0
+        const val DEFAULT_BASE_ODOMETER_KM = 0.0
     }
 }
 
@@ -31,6 +32,7 @@ class LauncherPreferences(private val context: Context) {
         val SERVER_URL = stringPreferencesKey("server_base_url")
         val BASE_ODOMETER = doublePreferencesKey("base_odometer_km")
         val ACCUMULATED_ODOMETER = doublePreferencesKey("accumulated_odometer_km")
+        val TRIP_ODOMETER = doublePreferencesKey("trip_odometer_km")
         val SIMULATOR_ENABLED = booleanPreferencesKey("simulator_enabled")
     }
 
@@ -40,7 +42,8 @@ class LauncherPreferences(private val context: Context) {
             serverBaseUrl = prefs[Keys.SERVER_URL] ?: LauncherSettings.DEFAULT_SERVER_URL,
             baseOdometerKm = baseOdo,
             accumulatedOdometerKm = prefs[Keys.ACCUMULATED_ODOMETER] ?: baseOdo,
-            simulatorEnabled = prefs[Keys.SIMULATOR_ENABLED] ?: false
+            tripOdometerKm = prefs[Keys.TRIP_ODOMETER] ?: 0.0,
+            isSimulatorEnabled = prefs[Keys.SIMULATOR_ENABLED] ?: false
         )
     }
 
@@ -66,6 +69,18 @@ class LauncherPreferences(private val context: Context) {
     suspend fun saveAccumulatedOdometerKm(km: Double) {
         context.dataStore.edit {
             it[Keys.ACCUMULATED_ODOMETER] = km.coerceAtLeast(0.0)
+        }
+    }
+
+    suspend fun saveTripOdometerKm(km: Double) {
+        context.dataStore.edit {
+            it[Keys.TRIP_ODOMETER] = km.coerceAtLeast(0.0)
+        }
+    }
+
+    suspend fun resetTripOdometer() {
+        context.dataStore.edit {
+            it[Keys.TRIP_ODOMETER] = 0.0
         }
     }
 

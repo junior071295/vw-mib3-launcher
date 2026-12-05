@@ -28,7 +28,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class SystemStatusState(
-    val clockText: String = "12:00",
+    val clockText: String = "12:00 AM",
     val wifiConnected: Boolean = false,
     val bluetoothEnabled: Boolean = false,
     val cellularConnected: Boolean = false,
@@ -42,7 +42,7 @@ class SystemStatusRepository(private val context: Context) {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val clockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val clockFormat = SimpleDateFormat("hh:mm a", Locale.US)
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -74,7 +74,7 @@ class SystemStatusRepository(private val context: Context) {
                 if (temp != null) {
                     _status.value = _status.value.copy(fallbackWeatherTempC = temp)
                 }
-                delay(20 * 60_000L) // Refresh every 20 minutes
+                delay(20 * 60_000L)
             }
         }
     }

@@ -18,26 +18,31 @@ import com.vw.mib3.launcher.ui.components.VehicleCard
 
 /**
  * Main VW MIB3 Home Screen split:
- * - Left Column (55% width): Vehicle Card (Speedometer + Red VW Gol Sedan 2D + RPM/Odo/Coolant)
- * - Right Column (45% width): Stacked Cluster Navigation Card + Now Playing Card
+ * - Left Column (55% width): Live Vehicle Card fed by TopwayCanRepository StateFlow
+ * - Right Column (45% width): Stacked Live Navigation Card + Now Playing Card
  */
 @Composable
 fun HomeScreen(
     telemetry: CarTelemetryState,
     navigation: NavigationState,
     nowPlaying: NowPlayingState,
+    notificationAccessGranted: Boolean,
     onPreviousTrack: () -> Unit,
     onPlayPause: () -> Unit,
     onNextTrack: () -> Unit,
+    onOpenZLink: () -> Unit,
+    onOpenGoogleMaps: () -> Unit,
+    onOpenWaze: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Left 55%: Vehicle Telemetry & 2D Gol Sedan Render
+        // Left 55%: Vehicle Telemetry & Studio Red VW Gol Sedan
         VehicleCard(
             telemetry = telemetry,
             modifier = Modifier
@@ -54,18 +59,25 @@ fun HomeScreen(
         ) {
             NavigationCard(
                 navigation = navigation,
+                notificationAccessGranted = notificationAccessGranted,
+                onOpenZLink = onOpenZLink,
+                onOpenGoogleMaps = onOpenGoogleMaps,
+                onOpenWaze = onOpenWaze,
+                onOpenNotificationSettings = onOpenNotificationSettings,
                 modifier = Modifier
-                    .weight(0.47f)
+                    .weight(0.49f)
                     .fillMaxSize()
             )
 
             NowPlayingCard(
                 nowPlaying = nowPlaying,
+                notificationAccessGranted = notificationAccessGranted,
                 onPrevious = onPreviousTrack,
                 onPlayPause = onPlayPause,
                 onNext = onNextTrack,
+                onOpenNotificationSettings = onOpenNotificationSettings,
                 modifier = Modifier
-                    .weight(0.53f)
+                    .weight(0.51f)
                     .fillMaxSize()
             )
         }

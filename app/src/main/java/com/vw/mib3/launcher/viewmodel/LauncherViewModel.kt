@@ -7,7 +7,6 @@ import com.vw.mib3.launcher.VwLauncherApp
 import com.vw.mib3.launcher.data.can.CarTelemetryState
 import com.vw.mib3.launcher.data.db.MaintenanceRecordEntity
 import com.vw.mib3.launcher.data.db.MaintenanceSyncStatus
-import com.vw.mib3.launcher.data.db.TrackCacheEntity
 import com.vw.mib3.launcher.data.db.TrackCacheStatus
 import com.vw.mib3.launcher.data.media.AudioReactiveState
 import com.vw.mib3.launcher.data.media.NowPlayingState
@@ -95,6 +94,11 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         _activeTab.value = tab
     }
 
+    // Trip Odometer Reset (Cluster screen button)
+    fun resetTripOdometer() {
+        canRepository.resetTripOdometer()
+    }
+
     // Media Controls
     fun onPlayPause() = mediaRepository.togglePlayPause()
     fun onNextTrack() = mediaRepository.skipToNext()
@@ -102,7 +106,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     // Maintenance Logging (Room + HTTP POST to configurable LAN server)
     fun logMaintenance(serviceType: String, notes: String = "") {
-        val currentOdo = telemetry.value.totalMileageKm.toInt()
+        val currentOdo = telemetry.value.odometerKm.toInt()
         val now = System.currentTimeMillis()
         viewModelScope.launch(Dispatchers.IO) {
             val insertedId = maintenanceDao.insert(
@@ -156,10 +160,6 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             maintenanceDao.deleteById(id)
         }
-    }
-
-    fun clearServiceFeedback() {
-        _serviceFeedback.value = null
     }
 
     private suspend fun postRecordToServer(

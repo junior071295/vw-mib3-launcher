@@ -1,6 +1,7 @@
 package com.vw.mib3.launcher.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothDisabled
@@ -23,18 +25,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vw.mib3.launcher.data.can.CarTelemetryState
 import com.vw.mib3.launcher.data.system.SystemStatusState
 import com.vw.mib3.launcher.ui.theme.VwColors
-import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
- * 36dp VW MIB3 OEM top status bar:
- * - Left: White VW logo + subtle MIB3/CAN status badge
- * - Right: Signal, Wi-Fi, Bluetooth, real CAN ambient temp (with GPS/weather fallback), digital clock
+ * 36dp VW MIB3 OEM top status bar matching the reference design:
+ * - Left: Clean white Volkswagen emblem (plus subtle SIM badge only when Simulator Mode is active)
+ * - Right: Cellular signal / 4G LTE, Wi-Fi, Bluetooth, real CAN ambient temp (with weather fallback),
+ *   vertical separator, and digital clock.
+ * - Bottom edge: Crisp thin GTI crimson red hairline.
  */
 @Composable
 fun TopStatusBar(
@@ -44,7 +50,7 @@ fun TopStatusBar(
 ) {
     val ambientTemp = telemetry.ambientTempC ?: systemStatus.fallbackWeatherTempC
     val tempLabel = if (ambientTemp != null) {
-        String.format(Locale.US, "%.1f%s", ambientTemp, telemetry.ambientTempUnit)
+        "${ambientTemp.roundToInt()}${telemetry.ambientTempUnit}"
     } else {
         "--°C"
     }
@@ -53,54 +59,65 @@ fun TopStatusBar(
         modifier = modifier
             .fillMaxWidth()
             .height(36.dp)
-            .background(VwColors.PianoBlack85)
+            .background(VwColors.DeepBlack.copy(alpha = 0.92f))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(36.dp)
-                .padding(horizontal = 18.dp),
+                .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Left: VW Logo + subtle model/mode badge
+            // Left: Pure white VW emblem
             Row(verticalAlignment = Alignment.CenterVertically) {
-                VwLogo(size = 22.dp, tint = VwColors.PureWhite)
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "VW GOL MIB3",
-                    color = VwColors.TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.6.sp
-                )
+                VwLogo(size = 24.dp, tint = VwColors.PureWhite)
                 if (telemetry.isSimulatorMode) {
                     Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "SIMULADOR",
-                        color = VwColors.GtiRed,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.2.sp
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(VwColors.GtiRed.copy(alpha = 0.22f))
+                            .border(1.dp, VwColors.GtiRed, RoundedCornerShape(3.dp))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "SIMULADOR",
+                            color = VwColors.PureWhite,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.0.sp
+                        )
+                    }
                 }
             }
 
-            // Right: Signal, Wi-Fi, Bluetooth, Ambient Temp, Digital Clock
+            // Right: Signal + 4G LTE, Wi-Fi, Bluetooth, Ambient Temp, Separator, Clock
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = if (systemStatus.cellularConnected) {
-                        Icons.Default.SignalCellular4Bar
-                    } else {
-                        Icons.Default.SignalCellularOff
-                    },
-                    contentDescription = "Señal móvil",
-                    tint = if (systemStatus.cellularConnected) VwColors.PureWhite else VwColors.TextMuted,
-                    modifier = Modifier.size(16.dp)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = if (systemStatus.cellularConnected) {
+                            Icons.Default.SignalCellular4Bar
+                        } else {
+                            Icons.Default.SignalCellularOff
+                        },
+                        contentDescription = "Señal móvil",
+                        tint = if (systemStatus.cellularConnected) VwColors.PureWhite else VwColors.TextMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    if (systemStatus.cellularConnected) {
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "LTE",
+                            color = VwColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
 
                 Icon(
                     imageVector = if (systemStatus.wifiConnected) Icons.Default.Wifi else Icons.Default.WifiOff,
@@ -120,50 +137,54 @@ fun TopStatusBar(
                     modifier = Modifier.size(16.dp)
                 )
 
-                // Ambient temperature (CAN onAmbient_Temp with weather/GPS fallback)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         imageVector = Icons.Default.Thermostat,
                         contentDescription = "Temperatura exterior",
-                        tint = if (telemetry.ambientTempC != null) VwColors.GtiRed else VwColors.TextSecondary,
+                        tint = VwColors.TextSecondary,
                         modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(3.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
                     Text(
                         text = tempLabel,
                         color = VwColors.PureWhite,
                         fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.4.sp
+                        fontWeight = FontWeight.Medium
                     )
                 }
 
-                // Vertical separator
                 Box(
                     modifier = Modifier
                         .width(1.dp)
-                        .height(14.dp)
+                        .height(15.dp)
                         .background(VwColors.MetallicBorder)
                 )
 
-                // Digital Clock
                 Text(
                     text = systemStatus.clockText,
                     color = VwColors.PureWhite,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.0.sp
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.5.sp
                 )
             }
         }
 
-        // Bottom hairline divider
+        // Crisp GTI crimson bottom hairline
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(VwColors.MetallicBorder)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            VwColors.GtiRed.copy(alpha = 0.45f),
+                            VwColors.GtiRed.copy(alpha = 0.90f),
+                            VwColors.GtiRed.copy(alpha = 0.45f)
+                        )
+                    )
+                )
         )
     }
 }

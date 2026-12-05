@@ -1,38 +1,40 @@
 package com.vw.mib3.launcher.data.can
 
+/**
+ * Live vehicle telemetry model fed directly by TopwayCanRepository (AIDL callbacks + 250ms polling).
+ * Neutral zero defaults ensure no fake static mockup values appear before live CAN data arrives.
+ */
 data class CarTelemetryState(
     val isConnected: Boolean = false,
     val isSimulatorMode: Boolean = false,
 
-    // Speed, RPM & Odometer
+    // Speed, RPM & Odometers
     val speedKmh: Int = 0,
-    val engineRpm: Int = 0,
-    val totalMileageKm: Double = 48200.0,
-    val totalMileageUnit: String = "km",
+    val rpm: Int = 0,
+    val odometerKm: Double = 0.0,
+    val odometerUnit: String = "km",
     val isUsingOdometerFallback: Boolean = true,
-    val rangeKm: Float = 420f,
-    val drivenDistanceKm: Int = 18,
-    val drivingTimeMinutes: Int = 24,
-    val gear: Int = 0, // 0=P, 1=R, 2=N, 3=D, etc.
+    val tripKm: Double = 0.0,
+    val rangeKm: Float = 0f,
+    val drivingTimeMinutes: Int = 0,
+    val gear: Int = 0,
 
     // Temperatures
-    val waterTempC: Int = 90,
-    val waterTempUnit: String = "°C",
+    val coolantTempC: Int = 0,
+    val coolantTempUnit: String = "°C",
     val ambientTempC: Float? = null,
     val ambientTempUnit: String = "°C",
-    val oilTempC: Float = 92f,
+    val oilTempC: Float? = null,
 
-    // Fuel & Battery
-    val batteryVoltage: Float = 14.1f,
+    // Fuel & Battery (fuel economy normalized to km/L)
+    val batteryVoltage: Float = 0f,
     val batteryVoltageUnit: String = "V",
     val voltageWarning: Boolean = false,
-    val fuelVolumeLiters: Float = 38.5f,
-    val fuelVolumeUnit: String = "L",
+    val fuelLiters: Float = 0f,
+    val fuelUnit: String = "L",
     val oilWarning: Boolean = false,
-    val avgFuelConsumption: Float = 6.8f,
-    val tripAvgFuelConsumption: Float = 6.4f,
-    val instantFuelConsumption: Float = 5.2f,
-    val fuelConsumptionUnit: String = "L/100km",
+    val avgFuelKmL: Float = 0f,
+    val instantFuelKmL: Float = 0f,
 
     // Doors (VW Gol Sedan: 4 doors + trunk)
     val leftFrontDoorOpen: Boolean = false,
@@ -54,4 +56,7 @@ data class CarTelemetryState(
 ) {
     val anyDoorOpen: Boolean
         get() = leftFrontDoorOpen || rightFrontDoorOpen || leftRearDoorOpen || rightRearDoorOpen || backDoorOpen
+
+    val anySeatbeltWarning: Boolean
+        get() = driverSeatbeltWarning || passengerSeatbeltWarning
 }

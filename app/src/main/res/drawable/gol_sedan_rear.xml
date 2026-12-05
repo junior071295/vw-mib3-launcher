@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Dead-on rear view of the red VW Gol Sedan for the Digital Cockpit Cluster highway view.
+    Zero side angle, zero door indicators.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="300dp"
+    android:height="240dp"
+    android:viewportWidth="300"
+    android:viewportHeight="240">
+
+    <!-- Ground contact shadow beneath tires -->
+    <path
+        android:fillColor="#AA000000"
+        android:pathData="M24,212 C24,202 80,198 150,198 C220,198 276,202 276,212 C276,222 220,228 150,228 C80,228 24,222 24,212 Z" />
+
+    <!-- Left & Right Rear Tires -->
+    <path
+        android:fillColor="#111214"
+        android:pathData="M34,162 L76,162 L76,214 C76,218 72,220 66,220 L44,220 C38,220 34,218 34,214 Z" />
+    <path
+        android:fillColor="#111214"
+        android:pathData="M224,162 L266,162 L266,214 C266,218 262,220 256,220 L234,220 C228,220 224,218 224,214 Z" />
+
+    <!-- Subtle roof antenna -->
+    <path
+        android:pathData="M150,24 L150,10"
+        android:strokeWidth="2.5"
+        android:strokeColor="#2A2A2A"
+        android:strokeLineCap="round" />
+
+    <!-- Side Mirrors (symmetrical left & right) -->
+    <path
+        android:fillColor="#9A0C16"
+        android:pathData="M58,82 L32,80 C28,80 26,84 27,89 L32,96 L56,94 Z" />
+    <path
+        android:fillColor="#9A0C16"
+        android:pathData="M242,82 L268,80 C272,80 274,84 273,89 L268,96 L244,94 Z" />
+
+    <!-- Cabin Upper Roof & C-Pillars (VW Tornado Red) -->
+    <path
+        android:fillColor="#B00D1A"
+        android:pathData="M80,32 C104,22 196,22 220,32 L248,96 L52,96 Z" />
+    <!-- Roof highlight -->
+    <path
+        android:fillColor="#D41624"
+        android:pathData="M88,36 C112,28 188,28 212,36 L220,44 C192,38 108,38 80,44 Z" />
+
+    <!-- Rear Windshield Glass -->
+    <path
+        android:fillColor="#12161D"
+        android:pathData="M84,42 C110,36 190,36 216,42 L234,92 C192,96 108,96 66,92 Z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#262C36" />
+    <!-- Subtle glass gloss reflection -->
+    <path
+        android:fillColor="#1AFFFFFF"
+        android:pathData="M90,46 C118,41 158,41 182,44 L156,88 L74,88 Z" />
+    <!-- High-mount center brake light (3rd brake LED bar) -->
+    <path
+        android:fillColor="#FF1744"
+        android:pathData="M126,44 L174,44 L172,48 L128,48 Z" />
+
+    <!-- Main Rear Sedan Body & Trunk Deck -->
+    <path
+        android:fillColor="#B80E1B"
+        android:pathData="M50,94 C98,90 202,90 250,94 C264,104 272,126 272,152 L270,184 C268,194 260,200 248,200 L52,200 C40,200 32,194 30,184 L28,152 C28,126 36,104 50,94 Z" />
+
+    <!-- Upper Trunk Metallic Specular Lip -->
+    <path
+        android:fillColor="#DC1927"
+        android:pathData="M56,96 C102,92 198,92 244,96 L254,114 C202,110 98,110 46,114 Z" />
+
+    <!-- Trunk Lid Panel Lines -->
+    <path
+        android:pathData="M80,104 L74,174 L226,174 L220,104"
+        android:strokeWidth="1.4"
+        android:strokeColor="#66060D" />
+
+    <!-- Left Taillight Housing + Glowing Red LED Signature -->
+    <path
+        android:fillColor="#6E040C"
+        android:pathData="M34,116 L96,118 L92,144 L32,142 Z" />
+    <path
+        android:fillColor="#FF1728"
+        android:pathData="M37,120 L92,122 L89,140 L35,138 Z" />
+    <path
+        android:fillColor="#FF8A80"
+        android:pathData="M42,126 L86,127 L84,132 L40,131 Z" />
+
+    <!-- Right Taillight Housing + Glowing Red LED Signature -->
+    <path
+        android:fillColor="#6E040C"
+        android:pathData="M266,116 L204,118 L208,144 L268,142 Z" />
+    <path
+        android:fillColor="#FF1728"
+        android:pathData="M263,120 L208,122 L211,140 L265,138 Z" />
+    <path
+        android:fillColor="#FF8A80"
+        android:pathData="M258,126 L214,127 L216,132 L260,131 Z" />
+
+    <!-- Centered Metallic VW Rear Emblem -->
+    <path
+        android:fillColor="#1A1A1A"
+        android:pathData="M150,120a11,11 0 1,0 0,22a11,11 0 1,0 0,-22z" />
+    <path
+        android:pathData="M150,121a10,10 0 1,0 0,20a10,10 0 1,0 0,-20z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#E8ECF0" />
+    <path
+        android:pathData="M143,125 L147.5,136 L150,131 L152.5,136 L157,125"
+        android:strokeWidth="1.5"
+        android:strokeColor="#E8ECF0"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M146,123 L150,131 L154,123"
+        android:strokeWidth="1.5"
+        android:strokeColor="#E8ECF0"
+        android:strokeLineCap="round" />
+
+    <!-- License Plate Recess (Dark Tinted Rear Bumper Pocket) -->
+    <path
+        android:fillColor="#7A0912"
+        android:pathData="M112,150 L188,150 L184,172 L116,172 Z" />
+    <path
+        android:fillColor="#1B1D22"
+        android:pathData="M118,153 L182,153 L180,169 L120,169 Z" />
+
+    <!-- Lower Rear Bumper Diffuser (Matte Black) -->
+    <path
+        android:fillColor="#15171A"
+        android:pathData="M48,184 L252,184 L244,202 L56,202 Z" />
+
+    <!-- Lower Bumper Red Reflectors -->
+    <path
+        android:fillColor="#D50000"
+        android:pathData="M56,188 L82,188 L80,192 L58,192 Z" />
+    <path
+        android:fillColor="#D50000"
+        android:pathData="M218,188 L244,188 L242,192 L220,192 Z" />
+
+    <!-- Subtle Dual Chrome Exhaust Tips (Left Side) -->
+    <path
+        android:fillColor="#4A4E54"
+        android:pathData="M74,196a5,4 0 1,0 0,8a5,4 0 1,0 0,-8z" />
+    <path
+        android:fillColor="#4A4E54"
+        android:pathData="M86,196a5,4 0 1,0 0,8a5,4 0 1,0 0,-8z" />
+    <path
+        android:fillColor="#0B0B0B"
+        android:pathData="M74,197.5a3.2,2.4 0 1,0 0,5a3.2,2.4 0 1,0 0,-5z" />
+    <path
+        android:fillColor="#0B0B0B"
+        android:pathData="M86,197.5a3.2,2.4 0 1,0 0,5a3.2,2.4 0 1,0 0,-5z" />
+</vector>

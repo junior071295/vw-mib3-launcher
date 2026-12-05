@@ -11,18 +11,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.outlined.CarRepair
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Smartphone
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -34,8 +37,8 @@ import com.vw.mib3.launcher.viewmodel.DockTab
 /**
  * 72dp bottom dock with 5 flat rectangular buttons (0dp corner radius) distributed evenly:
  * "Inicio", "Clúster", "Móvil", "Servicios", "Ajustes".
- * - Inactive: thin red outline (#E50914), red icon & text on dark background.
- * - Active: graphite gray (#2A2A2A) background with pure white (#FFFFFF) icon & text.
+ * - Inactive: dark background, thin red border (#E50914), outlined icon and text in red (#E50914).
+ * - Active: graphite gray (#2A2A2A) fill with pure white (#FFFFFF) icon and text.
  */
 @Composable
 fun BottomDock(
@@ -44,47 +47,71 @@ fun BottomDock(
     onLaunchMobile: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .height(72.dp)
-            .background(VwColors.DeepBlack)
+            .background(VwColors.DeepBlack.copy(alpha = 0.95f))
     ) {
-        DockItem(
-            label = "Inicio",
-            icon = Icons.Default.Home,
-            selected = activeTab == DockTab.INICIO,
-            onClick = { onSelectTab(DockTab.INICIO) },
-            modifier = Modifier.weight(1f)
+        // Top GTI red separator hairline
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            VwColors.GtiRed.copy(alpha = 0.45f),
+                            VwColors.GtiRed.copy(alpha = 0.90f),
+                            VwColors.GtiRed.copy(alpha = 0.45f)
+                        )
+                    )
+                )
         )
-        DockItem(
-            label = "Clúster",
-            icon = Icons.Default.Speed,
-            selected = activeTab == DockTab.CLUSTER,
-            onClick = { onSelectTab(DockTab.CLUSTER) },
-            modifier = Modifier.weight(1f)
-        )
-        DockItem(
-            label = "Móvil",
-            icon = Icons.Default.PhoneAndroid,
-            selected = false,
-            onClick = onLaunchMobile,
-            modifier = Modifier.weight(1f)
-        )
-        DockItem(
-            label = "Servicios",
-            icon = Icons.Default.Build,
-            selected = activeTab == DockTab.SERVICIOS,
-            onClick = { onSelectTab(DockTab.SERVICIOS) },
-            modifier = Modifier.weight(1f)
-        )
-        DockItem(
-            label = "Ajustes",
-            icon = Icons.Default.Settings,
-            selected = activeTab == DockTab.AJUSTES,
-            onClick = { onSelectTab(DockTab.AJUSTES) },
-            modifier = Modifier.weight(1f)
-        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            DockItem(
+                label = "Inicio",
+                icon = if (activeTab == DockTab.INICIO) Icons.Filled.Home else Icons.Outlined.Home,
+                selected = activeTab == DockTab.INICIO,
+                onClick = { onSelectTab(DockTab.INICIO) },
+                modifier = Modifier.weight(1f)
+            )
+            DockItem(
+                label = "Clúster",
+                icon = Icons.Outlined.Speed,
+                selected = activeTab == DockTab.CLUSTER,
+                onClick = { onSelectTab(DockTab.CLUSTER) },
+                modifier = Modifier.weight(1f)
+            )
+            DockItem(
+                label = "Móvil",
+                icon = Icons.Outlined.Smartphone,
+                selected = false,
+                onClick = onLaunchMobile,
+                modifier = Modifier.weight(1f)
+            )
+            DockItem(
+                label = "Servicios",
+                icon = Icons.Outlined.CarRepair,
+                selected = activeTab == DockTab.SERVICIOS,
+                onClick = { onSelectTab(DockTab.SERVICIOS) },
+                modifier = Modifier.weight(1f)
+            )
+            DockItem(
+                label = "Ajustes",
+                icon = Icons.Outlined.Settings,
+                selected = activeTab == DockTab.AJUSTES,
+                onClick = { onSelectTab(DockTab.AJUSTES) },
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }
 
@@ -98,7 +125,7 @@ private fun DockItem(
 ) {
     val bgColor = if (selected) VwColors.GraphiteActive else VwColors.DockInactiveBg
     val contentColor = if (selected) VwColors.PureWhite else VwColors.GtiRed
-    val borderColor = if (selected) VwColors.MetallicBorder else VwColors.GtiRed.copy(alpha = 0.72f)
+    val borderColor = if (selected) VwColors.MetallicBorder else VwColors.GtiRed.copy(alpha = 0.65f)
 
     Box(
         modifier = modifier
@@ -108,17 +135,6 @@ private fun DockItem(
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        // Subtle GTI top active bar when selected
-        if (selected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .background(VwColors.GtiRed)
-            )
-        }
-
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
@@ -129,13 +145,13 @@ private fun DockItem(
                 tint = contentColor,
                 modifier = Modifier.size(26.dp)
             )
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = label.uppercase(),
+                text = label,
                 color = contentColor,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.1.sp
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                letterSpacing = 0.3.sp
             )
         }
     }

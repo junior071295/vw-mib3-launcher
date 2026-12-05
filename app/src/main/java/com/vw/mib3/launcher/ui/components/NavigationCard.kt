@@ -1,12 +1,15 @@
 package com.vw.mib3.launcher.ui.components
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,8 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.RoundaboutRight
 import androidx.compose.material.icons.filled.Straight
 import androidx.compose.material.icons.filled.TurnLeft
@@ -28,10 +33,14 @@ import androidx.compose.material.icons.filled.UTurnLeft
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,169 +50,331 @@ import com.vw.mib3.launcher.data.navigation.NavigationState
 import com.vw.mib3.launcher.ui.theme.VwColors
 
 /**
- * Top-Right Cluster-Style Navigation Card fed by NavigationNotificationListenerService
- * (Google Maps / Waze live guidance, or simulated demo cues when no route is active).
+ * Top-Right Cluster-Style Navigation Card matching the VW MIB3 reference design.
+ * - Live Route (Priority 1: ZLink Android Auto/CarPlay; Priority 2: Google Maps / Waze):
+ *   Upper black inset panel with bold turn arrow + distance/street; lower bar split into ETA & Destination.
+ * - No Active Route: Clean "Sin ruta activa" state with quick-launch buttons for ZLink, Maps & Waze
+ *   (and a direct button to grant Notification Listener permission if not yet granted).
  */
 @Composable
 fun NavigationCard(
     navigation: NavigationState,
+    notificationAccessGranted: Boolean,
+    onOpenZLink: () -> Unit,
+    onOpenGoogleMaps: () -> Unit,
+    onOpenWaze: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     MibPanel(
         modifier = modifier,
-        borderColor = if (navigation.isLiveRoute) VwColors.GtiRed.copy(alpha = 0.8f) else VwColors.MetallicBorder
+        borderColor = if (navigation.hasActiveRoute) VwColors.GtiRed.copy(alpha = 0.72f) else VwColors.MetallicBorder
     ) {
-        Column(
+        if (navigation.hasActiveRoute) {
+            ActiveNavigationContent(navigation = navigation)
+        } else {
+            IdleNavigationContent(
+                notificationAccessGranted = notificationAccessGranted,
+                onOpenZLink = onOpenZLink,
+                onOpenGoogleMaps = onOpenGoogleMaps,
+                onOpenWaze = onOpenWaze,
+                onOpenNotificationSettings = onOpenNotificationSettings
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActiveNavigationContent(navigation: NavigationState) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(10.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Upper black inset instruction box matching reference screenshot
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color(0xFF070707))
+                .border(1.dp, VwColors.MetallicBorder.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Card Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Left: Large maneuver arrow with subtle red halo (or live notification maneuver bitmap)
+            Box(
+                modifier = Modifier.size(92.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                val bmp = navigation.maneuverBitmap
+                if (bmp != null) {
+                    val imgBmp = remember(bmp) { bmp.asImageBitmap() }
+                    Image(
+                        bitmap = imgBmp,
+                        contentDescription = "Maniobra",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(76.dp)
+                    )
+                } else {
+                    // Red outer glow + crisp pure white arrow
                     Icon(
-                        imageVector = Icons.Default.Navigation,
+                        imageVector = maneuverIcon(navigation.maneuver),
                         contentDescription = null,
-                        tint = VwColors.GtiRed,
-                        modifier = Modifier.size(16.dp)
+                        tint = VwColors.GtiRed.copy(alpha = 0.65f),
+                        modifier = Modifier.size(86.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "NAVEGACIÓN",
-                        color = VwColors.PureWhite,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.6.sp
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(
-                            if (navigation.isLiveRoute) {
-                                VwColors.GtiRed.copy(alpha = 0.20f)
-                            } else {
-                                VwColors.GraphiteActive
-                            }
-                        )
-                        .border(
-                            width = 1.dp,
-                            color = if (navigation.isLiveRoute) VwColors.GtiRed else VwColors.MetallicBorder,
-                            shape = RoundedCornerShape(3.dp)
-                        )
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = navigation.sourceApp.uppercase(),
-                        color = if (navigation.isLiveRoute) VwColors.PureWhite else VwColors.TextSecondary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.0.sp
-                    )
-                }
-            }
-
-            // Main Turn-by-Turn Row: Large Arrow Left + Distance & Street Right
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(86.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(VwColors.DeepBlack)
-                        .border(1.dp, VwColors.GtiRed.copy(alpha = 0.55f), RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
                     Icon(
                         imageVector = maneuverIcon(navigation.maneuver),
                         contentDescription = "Dirección",
                         tint = VwColors.PureWhite,
-                        modifier = Modifier.size(58.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(18.dp))
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = navigation.distanceText,
-                        color = VwColors.PureWhite,
-                        fontSize = 34.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.5).sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = navigation.streetInstruction,
-                        color = VwColors.TextSecondary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        lineHeight = 22.sp
+                        modifier = Modifier.size(78.dp)
                     )
                 }
             }
 
-            // Bottom Footer: ETA, Remaining Time & Destination
+            Spacer(modifier = Modifier.width(16.dp))
+
+            // Right: Bold Distance + Street Instruction
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = navigation.distanceText,
+                    color = VwColors.PureWhite,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = navigation.streetInstruction,
+                    color = VwColors.PureWhite.copy(alpha = 0.90f),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Normal,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 25.sp
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Lower split strip: ETA left | vertical divider | Red pin + Destination right
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.width(106.dp),
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = "ETA:",
+                    color = VwColors.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Normal
+                )
+                Text(
+                    text = navigation.etaText.ifBlank { "--" },
+                    color = VwColors.PureWhite,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight(0.75f)
+                    .background(VwColors.MetallicBorder)
+            )
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.LocationOn,
+                    contentDescription = null,
+                    tint = VwColors.GtiRed,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column {
+                    Text(
+                        text = "Destino: ${navigation.destinationText}",
+                        color = VwColors.PureWhite,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (navigation.sourceApp.isNotBlank()) {
+                        Text(
+                            text = navigation.sourceApp,
+                            color = VwColors.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IdleNavigationContent(
+    notificationAccessGranted: Boolean,
+    onOpenZLink: () -> Unit,
+    onOpenGoogleMaps: () -> Unit,
+    onOpenWaze: () -> Unit,
+    onOpenNotificationSettings: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF0A0A0A))
+                    .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Navigation,
+                    contentDescription = null,
+                    tint = VwColors.GtiRed,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(14.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Sin ruta activa",
+                    color = VwColors.PureWhite,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = if (notificationAccessGranted) {
+                        "Inicia una ruta en ZLink, Google Maps o Waze"
+                    } else {
+                        "Activa el acceso a notificaciones para leer rutas en vivo"
+                    },
+                    color = VwColors.TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 2
+                )
+            }
+        }
+
+        if (!notificationAccessGranted) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(4.dp))
-                    .background(VwColors.DeepBlack.copy(alpha = 0.72f))
-                    .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
+                    .background(VwColors.GtiRed.copy(alpha = 0.20f))
+                    .border(1.dp, VwColors.GtiRed, RoundedCornerShape(4.dp))
+                    .clickable(onClick = onOpenNotificationSettings)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "ETA ",
-                        color = VwColors.GtiRed,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp
-                    )
-                    Text(
-                        text = navigation.etaText,
-                        color = VwColors.PureWhite,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "  •  ${navigation.remainingTimeText}",
-                        color = VwColors.TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
+                Icon(
+                    imageVector = Icons.Default.NotificationsOff,
+                    contentDescription = null,
+                    tint = VwColors.PureWhite,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = navigation.destinationText,
-                    color = VwColors.TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 12.dp)
+                    text = "HABILITAR ACCESO A NOTIFICACIONES",
+                    color = VwColors.PureWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
                 )
             }
         }
+
+        // Quick-launch navigation shortcuts
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            NavQuickButton(
+                label = "ZLink",
+                highlighted = true,
+                onClick = onOpenZLink,
+                modifier = Modifier.weight(1f)
+            )
+            NavQuickButton(
+                label = "Google Maps",
+                highlighted = false,
+                onClick = onOpenGoogleMaps,
+                modifier = Modifier.weight(1f)
+            )
+            NavQuickButton(
+                label = "Waze",
+                highlighted = false,
+                onClick = onOpenWaze,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun NavQuickButton(
+    label: String,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(4.dp)
+    Box(
+        modifier = modifier
+            .height(42.dp)
+            .clip(shape)
+            .background(if (highlighted) VwColors.GraphiteActive else Color(0xFF0A0A0A))
+            .border(
+                width = 1.dp,
+                color = if (highlighted) VwColors.GtiRed else VwColors.MetallicBorder,
+                shape = shape
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = VwColors.PureWhite,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }
 

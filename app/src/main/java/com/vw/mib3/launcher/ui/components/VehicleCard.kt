@@ -16,14 +16,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeviceThermostat
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -50,10 +52,13 @@ import java.text.NumberFormat
 import java.util.Locale
 
 /**
- * Left Column (55% width) Vehicle Status Card:
- * - Top center: Large crisp digital speedometer ("60 km/h")
- * - Center: 2D VW Gol Sedan red render (R.drawable.gol_sedan_red) with live red door-open overlays
- * - Bottom row: RPM progress bar (left) | Digital Odometer (center) | Coolant Temp progress bar (right)
+ * Left Column (55% width) Vehicle Card matching the VW MIB3 / GTI reference design:
+ * - Top center: Large clean live digital speedometer (`telemetry.speedKmh`)
+ * - Center: Studio 3/4 red VW Gol Sedan (`R.drawable.gol_sedan_red`) over a glossy dark
+ *   perspective tile floor with red accent lines, plus live pulsing red door-open overlays.
+ * - Bottom telemetry strip framed by the angular red GTI divider:
+ *   Left: RPM (0–8000) with red bar & white needle | Center: Speed + live Odometer |
+ *   Right: Coolant Temp (50–130°C) with icon, hot-zone bar & white needle.
  */
 @Composable
 fun VehicleCard(
@@ -61,252 +66,392 @@ fun VehicleCard(
     modifier: Modifier = Modifier
 ) {
     val numberFormat = NumberFormat.getIntegerInstance(Locale.US)
-    val odometerText = "${numberFormat.format(telemetry.totalMileageKm.toLong())} ${telemetry.totalMileageUnit}"
+    val odometerText = "${numberFormat.format(telemetry.odometerKm.toLong())} ${telemetry.odometerUnit}"
 
     MibPanel(
         modifier = modifier,
+        backgroundColor = Color(0xEB090909),
         borderColor = if (telemetry.anyDoorOpen) VwColors.GtiRed else VwColors.MetallicBorder
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Top Center: Digital Speedometer
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = telemetry.speedKmh.toString(),
-                        color = VwColors.PureWhite,
-                        fontSize = 74.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-2).sp,
-                        lineHeight = 72.sp
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "km/h",
-                        color = VwColors.TextSecondary,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
-                }
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Glossy perspective dark tile showroom floor + subtle red laser lines
+            ShowroomPerspectiveFloor(
+                anyDoorOpen = telemetry.anyDoorOpen,
+                modifier = Modifier.fillMaxSize()
+            )
 
-                // Thin GTI red accent line beneath speedometer
-                Box(
-                    modifier = Modifier
-                        .width(120.dp)
-                        .height(2.dp)
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color.Transparent, VwColors.GtiRed, Color.Transparent)
-                            )
-                        )
-                )
-
-                // Door alert pill if any door/trunk is open
-                if (telemetry.anyDoorOpen) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(VwColors.GtiRed.copy(alpha = 0.2f))
-                            .border(1.dp, VwColors.GtiRed, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 10.dp, vertical = 2.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 18.dp, bottom = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Top Center: Clean Digital Speedometer (live state.speedKmh)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = buildOpenDoorSummary(telemetry),
-                            color = VwColors.AlertRedBright,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.0.sp
+                            text = telemetry.speedKmh.toString(),
+                            color = VwColors.PureWhite,
+                            fontSize = 68.sp,
+                            fontWeight = FontWeight.Normal,
+                            letterSpacing = (-1.5).sp,
+                            lineHeight = 66.sp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "km/h",
+                            color = VwColors.TextSecondary,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Light,
+                            modifier = Modifier.padding(bottom = 10.dp)
                         )
                     }
-                }
-            }
 
-            // Center: 2D Red VW Gol Sedan + Real-Time Door Indicators
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                // Subtle dark automotive stage glow under car
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawOval(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                VwColors.GtiRed.copy(alpha = if (telemetry.anyDoorOpen) 0.22f else 0.10f),
-                                Color.Transparent
-                            ),
-                            center = Offset(size.width / 2f, size.height / 2f),
-                            radius = size.minDimension * 0.62f
-                        ),
-                        topLeft = Offset(size.width * 0.16f, size.height * 0.08f),
-                        size = Size(size.width * 0.68f, size.height * 0.84f)
-                    )
+                    if (telemetry.anyDoorOpen) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(VwColors.GtiRed.copy(alpha = 0.24f))
+                                .border(1.dp, VwColors.AlertRedBright, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 12.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = buildOpenDoorSummary(telemetry),
+                                color = VwColors.PureWhite,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.0.sp
+                            )
+                        }
+                    }
                 }
 
-                // Aspect-locked container so door overlays align precisely with R.drawable.gol_sedan_red
+                // Center: Red VW Gol Sedan render + live pulsing door indicators
                 Box(
                     modifier = Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(320f / 620f),
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.gol_sedan_red),
                         contentDescription = "VW Gol Sedán Rojo",
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxWidth(0.84f)
+                            .padding(bottom = 10.dp)
                     )
 
-                    DoorOverlayIndicators(
-                        leftFrontOpen = telemetry.leftFrontDoorOpen,
-                        rightFrontOpen = telemetry.rightFrontDoorOpen,
-                        leftRearOpen = telemetry.leftRearDoorOpen,
-                        rightRearOpen = telemetry.rightRearDoorOpen,
-                        backDoorOpen = telemetry.backDoorOpen,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (telemetry.anyDoorOpen) {
+                        ThreeQuarterDoorIndicators(
+                            leftFrontOpen = telemetry.leftFrontDoorOpen,
+                            rightFrontOpen = telemetry.rightFrontDoorOpen,
+                            leftRearOpen = telemetry.leftRearDoorOpen,
+                            rightRearOpen = telemetry.rightRearDoorOpen,
+                            backDoorOpen = telemetry.backDoorOpen,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
-            }
 
-            // Bottom Row: RPM Bar (Left) | Odometer (Center) | Coolant Temp Bar (Right)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                // Left: RPM Bar
-                val rpmFraction = (telemetry.engineRpm / 7000f).coerceIn(0f, 1f)
-                val rpmColor = if (telemetry.engineRpm >= 5800) VwColors.AlertRedBright else VwColors.GtiRed
-                TelemetryBarGauge(
-                    label = "RPM",
-                    valueText = "${telemetry.engineRpm}",
-                    progress = rpmFraction,
-                    barColor = rpmColor,
-                    modifier = Modifier.weight(1f)
-                )
-
-                // Center: Digital Odometer
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                // Angular GTI Red Divider + Bottom 3-Column Live Telemetry Strip
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(VwColors.DeepBlack.copy(alpha = 0.7f))
-                        .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
                 ) {
-                    Text(
-                        text = if (telemetry.isUsingOdometerFallback) "ODÓMETRO (EST.)" else "ODÓMETRO",
-                        color = VwColors.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 1.2.sp
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = odometerText,
-                        color = VwColors.PureWhite,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp
-                    )
+                    // Angular red trapezoid/chevron divider line matching reference mockup
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(20.dp)
+                            .align(Alignment.TopCenter)
+                    ) {
+                        val w = size.width
+                        val yTop = 2.dp.toPx()
+                        val yLow = 14.dp.toPx()
+                        val path = Path().apply {
+                            moveTo(0f, yTop)
+                            lineTo(w * 0.28f, yTop)
+                            lineTo(w * 0.34f, yLow)
+                            lineTo(w * 0.66f, yLow)
+                            lineTo(w * 0.72f, yTop)
+                            lineTo(w, yTop)
+                        }
+                        drawPath(
+                            path = path,
+                            color = VwColors.GtiRed.copy(alpha = 0.28f),
+                            style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = path,
+                            color = VwColors.GtiRed.copy(alpha = 0.90f),
+                            style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 18.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        // Left: RPM (0..8000) with red progress bar and white needle marker
+                        val rpmFraction = (telemetry.rpm / 8000f).coerceIn(0f, 1f)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "RPM ${telemetry.rpm}",
+                                color = VwColors.PureWhite,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Normal,
+                                letterSpacing = 0.4.sp
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            GtiNeedleBar(
+                                progress = rpmFraction,
+                                fillFromLeft = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                            )
+                        }
+
+                        // Center: Live Speed label + Digital Odometer
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.weight(1.1f)
+                        ) {
+                            Text(
+                                text = "Velocidad: ${telemetry.speedKmh} km/h",
+                                color = VwColors.TextSecondary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Normal
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = odometerText,
+                                color = VwColors.PureWhite,
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+
+                        // Right: Coolant Temp (50..130°C) + red icon + bar with hot end zone & white needle
+                        val tempFraction = if (telemetry.coolantTempC <= 0) {
+                            0f
+                        } else {
+                            ((telemetry.coolantTempC - 50f) / 80f).coerceIn(0f, 1f)
+                        }
+                        val tempDisplay = if (telemetry.coolantTempC > 0) {
+                            "${telemetry.coolantTempC}${telemetry.coolantTempUnit}"
+                        } else {
+                            "--°C"
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                Text(
+                                    text = tempDisplay,
+                                    color = if (telemetry.coolantTempC >= 105) {
+                                        VwColors.AlertRedBright
+                                    } else {
+                                        VwColors.PureWhite
+                                    },
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Normal
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Default.DeviceThermostat,
+                                    contentDescription = "Temperatura refrigerante",
+                                    tint = VwColors.GtiRed,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            GtiNeedleBar(
+                                progress = tempFraction,
+                                fillFromLeft = false,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                            )
+                        }
+                    }
                 }
-
-                // Right: Coolant Temperature Bar (50°C .. 130°C)
-                val tempFraction = ((telemetry.waterTempC - 50f) / 80f).coerceIn(0f, 1f)
-                val tempColor = when {
-                    telemetry.waterTempC >= 105 -> VwColors.AlertRedBright
-                    telemetry.waterTempC < 65 -> VwColors.CoolBlue
-                    else -> VwColors.GtiRed
-                }
-                TelemetryBarGauge(
-                    label = "TEMP. AGUA",
-                    valueText = "${telemetry.waterTempC}${telemetry.waterTempUnit}",
-                    progress = tempFraction,
-                    barColor = tempColor,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TelemetryBarGauge(
-    label: String,
-    valueText: String,
-    progress: Float,
-    barColor: Color,
-    modifier: Modifier = Modifier
-) {
-    val animatedProgress by animateFloatAsState(
-        targetValue = progress.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 220),
-        label = "gauge_progress"
-    )
-
-    Column(modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = label,
-                color = VwColors.TextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.0.sp
-            )
-            Text(
-                text = valueText,
-                color = VwColors.PureWhite,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(8.dp)
-        ) {
-            val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
-            // Track
-            drawRoundRect(
-                color = VwColors.MetallicBorder,
-                size = size,
-                cornerRadius = radius
-            )
-            // Filled progress
-            val fillWidth = (size.width * animatedProgress).coerceAtLeast(if (animatedProgress > 0f) 4f else 0f)
-            if (fillWidth > 0f) {
-                drawRoundRect(
-                    color = barColor,
-                    size = Size(fillWidth, size.height),
-                    cornerRadius = radius
-                )
             }
         }
     }
 }
 
 /**
- * Draws crisp pulsing bright-red door & trunk open arcs aligned with the VW Gol Sedan top-down view.
+ * Glossy dark perspective showroom floor with red perspective guide lines matching the Home reference.
  */
 @Composable
-private fun DoorOverlayIndicators(
+private fun ShowroomPerspectiveFloor(
+    anyDoorOpen: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val horizonY = h * 0.48f
+        val floorBottomY = h * 0.84f
+
+        // Dark reflective gradient on floor region
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color(0xFF14161A).copy(alpha = 0.72f),
+                    Color(0xFF0A0B0D).copy(alpha = 0.94f),
+                    Color(0xFF080808)
+                ),
+                startY = horizonY,
+                endY = h
+            ),
+            topLeft = Offset(0f, horizonY),
+            size = Size(w, h - horizonY)
+        )
+
+        // Subtle crimson floor reflection beneath the red car
+        drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    VwColors.GtiRed.copy(alpha = if (anyDoorOpen) 0.30f else 0.16f),
+                    Color.Transparent
+                ),
+                center = Offset(w * 0.50f, h * 0.68f),
+                radius = w * 0.42f
+            ),
+            topLeft = Offset(w * 0.08f, h * 0.50f),
+            size = Size(w * 0.84f, h * 0.34f)
+        )
+
+        // Perspective grid lines converging slightly toward upper center
+        val vanishX = w * 0.50f
+        val vanishY = h * 0.30f
+        val gridColor = Color(0xFF282B30).copy(alpha = 0.65f)
+
+        // Horizontal tile lines with perspective compression
+        val rowFractions = listOf(0.52f, 0.57f, 0.64f, 0.73f, 0.82f)
+        rowFractions.forEachIndexed { idx, frac ->
+            val y = h * frac
+            val stroke = if (idx == 2) 1.4.dp.toPx() else 1.dp.toPx()
+            val color = if (idx == 2) VwColors.GtiRed.copy(alpha = 0.42f) else gridColor
+            drawLine(
+                color = color,
+                start = Offset(0f, y),
+                end = Offset(w, y),
+                strokeWidth = stroke
+            )
+        }
+
+        // Perspective longitudinal floor lines
+        val bottomAnchors = listOf(-0.35f, 0.05f, 0.32f, 0.58f, 0.84f, 1.25f)
+        bottomAnchors.forEachIndexed { idx, anchor ->
+            val bx = w * anchor
+            // Intersect segment from (vanishX, vanishY) to (bx, floorBottomY) at horizonY
+            val t = (horizonY - vanishY) / (floorBottomY - vanishY)
+            val topX = vanishX + (bx - vanishX) * t
+            val isRedAccent = (idx == 1 || idx == 4)
+            drawLine(
+                color = if (isRedAccent) VwColors.GtiRed.copy(alpha = 0.62f) else gridColor,
+                start = Offset(topX, horizonY),
+                end = Offset(bx, floorBottomY),
+                strokeWidth = if (isRedAccent) 1.8.dp.toPx() else 1.dp.toPx()
+            )
+        }
+    }
+}
+
+/**
+ * Horizontal GTI telemetry gauge with red glow bar and crisp white vertical needle marker.
+ * - fillFromLeft = true (RPM): fills from left to current needle in glowing GTI red.
+ * - fillFromLeft = false (Coolant Temp): dark track with hot red zone on the right + white needle.
+ */
+@Composable
+private fun GtiNeedleBar(
+    progress: Float,
+    fillFromLeft: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val animated by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 200),
+        label = "gti_needle_progress"
+    )
+
+    Canvas(modifier = modifier) {
+        val barHeight = 6.dp.toPx()
+        val barTop = (size.height - barHeight) / 2f
+        val r = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+
+        // Base dark metallic track
+        drawRoundRect(
+            color = Color(0xFF24262A),
+            topLeft = Offset(0f, barTop),
+            size = Size(size.width, barHeight),
+            cornerRadius = r
+        )
+
+        if (fillFromLeft) {
+            val fillW = (size.width * animated).coerceAtLeast(if (animated > 0f) 4f else 0f)
+            if (fillW > 0f) {
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(
+                        listOf(Color(0xFF8E000A), VwColors.GtiRed, Color(0xFFFF3B47))
+                    ),
+                    topLeft = Offset(0f, barTop),
+                    size = Size(fillW, barHeight),
+                    cornerRadius = r
+                )
+            }
+        } else {
+            // Coolant bar: warm red zone on the right third (matching reference mockup)
+            val hotStart = size.width * 0.62f
+            drawRoundRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, VwColors.GtiRed.copy(alpha = 0.85f), VwColors.AlertRedBright),
+                    startX = hotStart,
+                    endX = size.width
+                ),
+                topLeft = Offset(hotStart, barTop),
+                size = Size(size.width - hotStart, barHeight),
+                cornerRadius = r
+            )
+        }
+
+        // Crisp white vertical needle marker
+        val markerX = (size.width * animated).coerceIn(2.dp.toPx(), size.width - 2.dp.toPx())
+        drawLine(
+            color = VwColors.PureWhite,
+            start = Offset(markerX, 0f),
+            end = Offset(markerX, size.height),
+            strokeWidth = 2.2.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+/**
+ * Bright pulsing red door/trunk open markers aligned over the 3/4 front-left VW Gol Sedan render.
+ */
+@Composable
+private fun ThreeQuarterDoorIndicators(
     leftFrontOpen: Boolean,
     rightFrontOpen: Boolean,
     leftRearOpen: Boolean,
@@ -314,106 +459,40 @@ private fun DoorOverlayIndicators(
     backDoorOpen: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "door_pulse")
+    val infiniteTransition = rememberInfiniteTransition(label = "home_door_pulse")
     val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.55f,
+        initialValue = 0.45f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 650, easing = EaseInOutSine),
+            animation = tween(durationMillis = 600, easing = EaseInOutSine),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "door_pulse_alpha"
+        label = "home_door_pulse_alpha"
     )
 
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
         val brightRed = VwColors.AlertRedBright.copy(alpha = pulseAlpha)
-        val fillRed = VwColors.GtiRed.copy(alpha = 0.34f * pulseAlpha)
-        val strokePx = 4.dp.toPx()
+        val glowRed = VwColors.GtiRed.copy(alpha = 0.35f * pulseAlpha)
 
-        // Left Front Door (driver side, top-left swing out)
-        if (leftFrontOpen) {
-            val hinge = Offset(w * 0.23f, h * 0.34f)
-            val edge = Offset(w * 0.01f, h * 0.49f)
-            val bodyEnd = Offset(w * 0.23f, h * 0.53f)
-            val doorPath = Path().apply {
-                moveTo(hinge.x, hinge.y)
-                lineTo(edge.x, edge.y)
-                lineTo(bodyEnd.x, bodyEnd.y)
-                close()
-            }
-            drawPath(doorPath, color = fillRed)
-            drawLine(brightRed, start = hinge, end = edge, strokeWidth = strokePx, cap = StrokeCap.Round)
-            drawCircle(brightRed, radius = 5.dp.toPx(), center = edge)
+        fun drawDoorBeacon(nx: Float, ny: Float) {
+            val center = Offset(w * nx, h * ny)
+            drawCircle(color = glowRed, radius = 24.dp.toPx(), center = center)
+            drawCircle(color = brightRed, radius = 10.dp.toPx(), center = center, style = Stroke(width = 2.5.dp.toPx()))
+            drawCircle(color = VwColors.PureWhite.copy(alpha = pulseAlpha), radius = 3.5.dp.toPx(), center = center)
         }
 
-        // Right Front Door (passenger side, top-right swing out)
-        if (rightFrontOpen) {
-            val hinge = Offset(w * 0.77f, h * 0.34f)
-            val edge = Offset(w * 0.99f, h * 0.49f)
-            val bodyEnd = Offset(w * 0.77f, h * 0.53f)
-            val doorPath = Path().apply {
-                moveTo(hinge.x, hinge.y)
-                lineTo(edge.x, edge.y)
-                lineTo(bodyEnd.x, bodyEnd.y)
-                close()
-            }
-            drawPath(doorPath, color = fillRed)
-            drawLine(brightRed, start = hinge, end = edge, strokeWidth = strokePx, cap = StrokeCap.Round)
-            drawCircle(brightRed, radius = 5.dp.toPx(), center = edge)
-        }
-
-        // Left Rear Door
-        if (leftRearOpen) {
-            val hinge = Offset(w * 0.23f, h * 0.54f)
-            val edge = Offset(w * 0.02f, h * 0.69f)
-            val bodyEnd = Offset(w * 0.23f, h * 0.72f)
-            val doorPath = Path().apply {
-                moveTo(hinge.x, hinge.y)
-                lineTo(edge.x, edge.y)
-                lineTo(bodyEnd.x, bodyEnd.y)
-                close()
-            }
-            drawPath(doorPath, color = fillRed)
-            drawLine(brightRed, start = hinge, end = edge, strokeWidth = strokePx, cap = StrokeCap.Round)
-            drawCircle(brightRed, radius = 5.dp.toPx(), center = edge)
-        }
-
-        // Right Rear Door
-        if (rightRearOpen) {
-            val hinge = Offset(w * 0.77f, h * 0.54f)
-            val edge = Offset(w * 0.98f, h * 0.69f)
-            val bodyEnd = Offset(w * 0.77f, h * 0.72f)
-            val doorPath = Path().apply {
-                moveTo(hinge.x, hinge.y)
-                lineTo(edge.x, edge.y)
-                lineTo(bodyEnd.x, bodyEnd.y)
-                close()
-            }
-            drawPath(doorPath, color = fillRed)
-            drawLine(brightRed, start = hinge, end = edge, strokeWidth = strokePx, cap = StrokeCap.Round)
-            drawCircle(brightRed, radius = 5.dp.toPx(), center = edge)
-        }
-
-        // Back Door / Trunk (Cajuela)
-        if (backDoorOpen) {
-            val trunkRectTopLeft = Offset(w * 0.27f, h * 0.80f)
-            val trunkRectSize = Size(w * 0.46f, h * 0.16f)
-            drawRoundRect(
-                color = fillRed,
-                topLeft = trunkRectTopLeft,
-                size = trunkRectSize,
-                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
-            )
-            drawRoundRect(
-                color = brightRed,
-                topLeft = trunkRectTopLeft,
-                size = trunkRectSize,
-                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                style = Stroke(width = 3.dp.toPx())
-            )
-        }
+        // Driver door (front-left visible door on 3/4 view)
+        if (leftFrontOpen) drawDoorBeacon(0.62f, 0.56f)
+        // Passenger door (far right-front side)
+        if (rightFrontOpen) drawDoorBeacon(0.32f, 0.44f)
+        // Rear-left door (visible rear side door)
+        if (leftRearOpen) drawDoorBeacon(0.75f, 0.51f)
+        // Rear-right door (far rear side)
+        if (rightRearOpen) drawDoorBeacon(0.46f, 0.36f)
+        // Trunk / Back door (rear deck)
+        if (backDoorOpen) drawDoorBeacon(0.84f, 0.43f)
     }
 }
 
@@ -425,5 +504,5 @@ private fun buildOpenDoorSummary(telemetry: CarTelemetryState): String {
         if (telemetry.rightRearDoorOpen) add("TRAS. DER")
         if (telemetry.backDoorOpen) add("CAJUELA")
     }
-    return "ABIERTO: ${openList.joinToString(" • ")}"
+    return "PUERTA ABIERTA: ${openList.joinToString(" • ")}"
 }

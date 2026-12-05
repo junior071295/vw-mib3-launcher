@@ -5,24 +5,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Shared singleton repository bridging NotificationListenerService navigation updates
- * (Google Maps / Waze) with Compose UI. Falls back to realistic cluster demo cues when
- * no active navigation notification is present.
+ * Shared singleton repository receiving live turn-by-turn navigation cues from
+ * MediaNotificationListener (Priority 1: ZLink / Android Auto / CarPlay;
+ * Priority 2: Google Maps, Waze, and other system navigation apps).
  */
 object NavigationRepository {
 
-    private val simulatedDefault = NavigationState(
-        isLiveRoute = false,
-        sourceApp = "Simulación Clúster",
-        distanceText = "En 250 m",
-        streetInstruction = "Incorpórese a Av. Universidad",
-        etaText = "14:35",
-        remainingTimeText = "12 min",
-        destinationText = "Av. Universidad 1200",
-        maneuver = ManeuverDirection.SLIGHT_RIGHT
-    )
+    private val emptyState = NavigationState(hasActiveRoute = false)
 
-    private val _navigationState = MutableStateFlow(simulatedDefault)
+    private val _navigationState = MutableStateFlow(emptyState)
     val navigationState: StateFlow<NavigationState> = _navigationState.asStateFlow()
 
     private val _listenerConnected = MutableStateFlow(false)
@@ -31,15 +22,15 @@ object NavigationRepository {
     fun setListenerConnected(connected: Boolean) {
         _listenerConnected.value = connected
         if (!connected) {
-            _navigationState.value = simulatedDefault
+            _navigationState.value = emptyState
         }
     }
 
     fun updateLiveNavigation(state: NavigationState) {
-        _navigationState.value = state.copy(isLiveRoute = true)
+        _navigationState.value = state.copy(hasActiveRoute = true)
     }
 
     fun clearLiveNavigation() {
-        _navigationState.value = simulatedDefault
+        _navigationState.value = emptyState
     }
 }

@@ -121,7 +121,7 @@ fun ServicesScreen(
                             letterSpacing = 1.4.sp
                         )
                         Text(
-                            text = "${numberFmt.format(telemetry.totalMileageKm.toLong())} km",
+                            text = "${numberFmt.format(telemetry.odometerKm.toLong())} km",
                             color = VwColors.GtiRed,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold

@@ -57,10 +57,11 @@ import com.vw.mib3.launcher.viewmodel.ArtworkCacheSummary
 import java.util.Locale
 
 /**
- * Settings & CAN Simulator Screen:
- * - Left: Server URL, Manual Odometer Fallback, Factory Topway CAN Settings (`com.tw.car/.VWActivitySeting`),
- *   Android System Settings, Notification Listener & Audio Visualizer permissions, Wi-Fi Motion Artwork cache status.
- * - Right: Interactive Simulator Mode toggle with sliders & switches for RPM, speed, temps, odometer, doors & telltales.
+ * Settings & CAN Bus Simulator Screen:
+ * - Left: Server URL, Manual Base Odometer Fallback, Factory Topway CAN Settings (`com.tw.car/.VWActivitySeting`),
+ *   Android Settings, Notification Listener & Audio Visualizer permissions, Wi-Fi Motion Artwork cache status.
+ * - Right: Simulator Mode toggle (OFF by default) with live sliders & switches for RPM, speed, temps,
+ *   odometer, doors, and cluster telltales (including Líq. Limpiaparabrisas).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -234,7 +235,7 @@ fun SettingsScreen(
                 ) {
                     ShortcutTile(
                         title = "Notificaciones / Media",
-                        subtitle = if (notificationAccessGranted) "Activo (Maps/Waze/Media)" else "Tocar para habilitar",
+                        subtitle = if (notificationAccessGranted) "Activo (ZLink/Maps/Waze)" else "Tocar para habilitar",
                         icon = Icons.Default.NotificationsActive,
                         accent = !notificationAccessGranted,
                         onClick = onOpenNotificationSettings,
@@ -295,12 +296,12 @@ fun SettingsScreen(
             }
         }
 
-        // Right Column (52%): Interactive CAN Bus Simulator Mode
+        // Right Column (52%): Interactive CAN Bus Simulator Mode (OFF by default)
         MibPanel(
             modifier = Modifier
                 .weight(0.52f)
                 .fillMaxHeight(),
-            borderColor = if (settings.simulatorEnabled) VwColors.GtiRed else VwColors.MetallicBorder
+            borderColor = if (settings.isSimulatorEnabled) VwColors.GtiRed else VwColors.MetallicBorder
         ) {
             Column(
                 modifier = Modifier
@@ -323,14 +324,14 @@ fun SettingsScreen(
                             letterSpacing = 1.4.sp
                         )
                         Text(
-                            text = "Prueba velocidad, RPM, temperaturas, odómetro y puertas sin vehículo",
+                            text = "Desactivado por defecto. Actívalo solo para pruebas sin vehículo.",
                             color = VwColors.TextSecondary,
                             fontSize = 12.sp
                         )
                     }
 
                     Switch(
-                        checked = settings.simulatorEnabled,
+                        checked = settings.isSimulatorEnabled,
                         onCheckedChange = onToggleSimulator,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = VwColors.PureWhite,
@@ -346,45 +347,45 @@ fun SettingsScreen(
                     label = "Velocidad",
                     valueText = "${telemetry.speedKmh} km/h",
                     value = telemetry.speedKmh.toFloat(),
-                    range = 0f..220f,
-                    enabled = settings.simulatorEnabled,
+                    range = 0f..240f,
+                    enabled = settings.isSimulatorEnabled,
                     onValueChange = { v -> onUpdateSimulator { it.copy(speedKmh = v.toInt()) } }
                 )
 
                 SimSlider(
                     label = "RPM Motor",
-                    valueText = "${telemetry.engineRpm} RPM",
-                    value = telemetry.engineRpm.toFloat(),
-                    range = 0f..7000f,
-                    enabled = settings.simulatorEnabled,
-                    onValueChange = { v -> onUpdateSimulator { it.copy(engineRpm = v.toInt()) } }
+                    valueText = "${telemetry.rpm} RPM",
+                    value = telemetry.rpm.toFloat(),
+                    range = 0f..8000f,
+                    enabled = settings.isSimulatorEnabled,
+                    onValueChange = { v -> onUpdateSimulator { it.copy(rpm = v.toInt()) } }
                 )
 
                 SimSlider(
-                    label = "Temp. Anticongelante",
-                    valueText = "${telemetry.waterTempC} °C",
-                    value = telemetry.waterTempC.toFloat(),
-                    range = 50f..125f,
-                    enabled = settings.simulatorEnabled,
-                    onValueChange = { v -> onUpdateSimulator { it.copy(waterTempC = v.toInt()) } }
+                    label = "Temp. Refrigerante",
+                    valueText = "${telemetry.coolantTempC} °C",
+                    value = telemetry.coolantTempC.toFloat().coerceIn(50f, 130f),
+                    range = 50f..130f,
+                    enabled = settings.isSimulatorEnabled,
+                    onValueChange = { v -> onUpdateSimulator { it.copy(coolantTempC = v.toInt()) } }
                 )
 
                 SimSlider(
                     label = "Temp. Exterior",
-                    valueText = String.format(Locale.US, "%.1f °C", telemetry.ambientTempC ?: 23f),
-                    value = telemetry.ambientTempC ?: 23f,
+                    valueText = String.format(Locale.US, "%.1f °C", telemetry.ambientTempC ?: 21f),
+                    value = (telemetry.ambientTempC ?: 21f).coerceIn(-5f, 45f),
                     range = -5f..45f,
-                    enabled = settings.simulatorEnabled,
+                    enabled = settings.isSimulatorEnabled,
                     onValueChange = { v -> onUpdateSimulator { it.copy(ambientTempC = v) } }
                 )
 
                 SimSlider(
                     label = "Odómetro Simulado",
-                    valueText = "${telemetry.totalMileageKm.toInt()} km",
-                    value = telemetry.totalMileageKm.toFloat().coerceIn(0f, 300_000f),
+                    valueText = "${telemetry.odometerKm.toInt()} km",
+                    value = telemetry.odometerKm.toFloat().coerceIn(0f, 300_000f),
                     range = 0f..300_000f,
-                    enabled = settings.simulatorEnabled,
-                    onValueChange = { v -> onUpdateSimulator { it.copy(totalMileageKm = v.toDouble()) } }
+                    enabled = settings.isSimulatorEnabled,
+                    onValueChange = { v -> onUpdateSimulator { it.copy(odometerKm = v.toDouble()) } }
                 )
 
                 SimSlider(
@@ -392,7 +393,7 @@ fun SettingsScreen(
                     valueText = String.format(Locale.US, "%.1f V", telemetry.batteryVoltage),
                     value = telemetry.batteryVoltage.coerceIn(10.5f, 15.0f),
                     range = 10.5f..15.0f,
-                    enabled = settings.simulatorEnabled,
+                    enabled = settings.isSimulatorEnabled,
                     onValueChange = { v ->
                         onUpdateSimulator {
                             it.copy(batteryVoltage = v, voltageWarning = v < 11.8f)
@@ -402,13 +403,13 @@ fun SettingsScreen(
 
                 SimSlider(
                     label = "Combustible",
-                    valueText = String.format(Locale.US, "%.1f L", telemetry.fuelVolumeLiters),
-                    value = telemetry.fuelVolumeLiters.coerceIn(0f, 55f),
+                    valueText = String.format(Locale.US, "%.1f L", telemetry.fuelLiters),
+                    value = telemetry.fuelLiters.coerceIn(0f, 55f),
                     range = 0f..55f,
-                    enabled = settings.simulatorEnabled,
+                    enabled = settings.isSimulatorEnabled,
                     onValueChange = { v ->
                         onUpdateSimulator {
-                            it.copy(fuelVolumeLiters = v, rangeKm = v * 12.5f)
+                            it.copy(fuelLiters = v, rangeKm = v * 12.5f)
                         }
                     }
                 )
@@ -426,19 +427,19 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    SimToggleChip("Piloto", telemetry.leftFrontDoorOpen, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Piloto", telemetry.leftFrontDoorOpen, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(leftFrontDoorOpen = checked) }
                     }
-                    SimToggleChip("Copiloto", telemetry.rightFrontDoorOpen, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Copiloto", telemetry.rightFrontDoorOpen, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(rightFrontDoorOpen = checked) }
                     }
-                    SimToggleChip("Tras. Izq", telemetry.leftRearDoorOpen, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Tras. Izq", telemetry.leftRearDoorOpen, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(leftRearDoorOpen = checked) }
                     }
-                    SimToggleChip("Tras. Der", telemetry.rightRearDoorOpen, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Tras. Der", telemetry.rightRearDoorOpen, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(rightRearDoorOpen = checked) }
                     }
-                    SimToggleChip("Cajuela", telemetry.backDoorOpen, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Cajuela", telemetry.backDoorOpen, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(backDoorOpen = checked) }
                     }
                 }
@@ -456,25 +457,25 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    SimToggleChip("Freno Mano", telemetry.handbrakeEngaged, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Freno Mano", telemetry.handbrakeEngaged, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(handbrakeEngaged = checked) }
                     }
-                    SimToggleChip("Luces", telemetry.headlightsOn, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Luces", telemetry.headlightsOn, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(headlightsOn = checked) }
                     }
-                    SimToggleChip("Cint. Piloto", telemetry.driverSeatbeltWarning, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Cinturón", telemetry.driverSeatbeltWarning, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(driverSeatbeltWarning = checked) }
                     }
-                    SimToggleChip("Cint. Copil.", telemetry.passengerSeatbeltWarning, settings.simulatorEnabled) { checked ->
-                        onUpdateSimulator { it.copy(passengerSeatbeltWarning = checked) }
+                    SimToggleChip("Líq. Limpiaparabrisas", telemetry.washingFluidWarning, settings.isSimulatorEnabled) { checked ->
+                        onUpdateSimulator { it.copy(washingFluidWarning = checked) }
                     }
-                    SimToggleChip("Dir. Izq", telemetry.leftTurnSignal, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Dir. Izq", telemetry.leftTurnSignal, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(leftTurnSignal = checked) }
                     }
-                    SimToggleChip("Dir. Der", telemetry.rightTurnSignal, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Dir. Der", telemetry.rightTurnSignal, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(rightTurnSignal = checked) }
                     }
-                    SimToggleChip("Intermitentes", telemetry.hazardLights, settings.simulatorEnabled) { checked ->
+                    SimToggleChip("Intermitentes", telemetry.hazardLights, settings.isSimulatorEnabled) { checked ->
                         onUpdateSimulator { it.copy(hazardLights = checked) }
                     }
                 }

@@ -24,14 +24,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Native Topway TS10 CAN Bus repository using explicit AIDL service binding to
+ * Native Topway TS10 CAN Bus repository using explicit AIDL binding to
  * `com.tw.carinfoservice` (`com.tw.carinfoservice.CarService.Bind`).
  *
- * Includes:
- * - Automatic odometer fallback: when the VW Gol CAN decoder reports -1 or 0 for total mileage,
- *   distance is integrated from speed * dt over the user-configured base odometer in DataStore.
- * - Simulator Mode: allows live testing of RPM, speed, temps, odometer, doors, and telltales
- *   without being connected to the car.
+ * Features:
+ * - Live CarServiceCallBack listener + 250ms CarServiceAidl polling backup (ignoring -1 sentinels).
+ * - VW Gol polarity fixes:
+ *     * Handbrake inverted (`!mHandbrake` and `getHandbrake() == 0`).
+ *     * Turn signals (`onTurn_Signal` / `getTurn_Signal`): 1=LEFT, 2=RIGHT, 3=HAZARD, 0/-1=OFF,
+ *       with swapped left/right callback correction for VW Gol CAN boxes.
+ * - Automatic L/100km -> km/L conversion (`100f / value`) for average and instant consumption.
+ * - Automatic odometer fallback & Trip odometer (`tripKm`) integrating `speedKmh * dt` in DataStore.
+ * - Simulator Mode OFF by default (`isSimulatorEnabled = false`).
  */
 class TopwayCanRepository(
     private val context: Context,
@@ -41,18 +45,29 @@ class TopwayCanRepository(
         private const val TAG = "TopwayCanRepository"
         private const val TOPWAY_PACKAGE = "com.tw.carinfoservice"
         private const val TOPWAY_BIND_ACTION = "com.tw.carinfoservice.CarService.Bind"
-        private const val ODOMETER_PERSIST_INTERVAL_MS = 10_000L
-        private const val RECONNECT_DELAY_MS = 5_000L
+        private const val POLLING_INTERVAL_MS = 250L
+        private const val DISTANCE_INTEGRATION_MS = 500L
+        private const val ODOMETER_PERSIST_INTERVAL_MS = 8_000L
+        private const val RECONNECT_DELAY_MS = 4_000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
     private var carService: CarServiceAidl? = null
     private var isBound = false
     private var reconnectJob: Job? = null
+    private var pollingJob: Job? = null
 
+    @Volatile
     private var hasValidCanOdometer = false
-    private var fallbackOdometerKm: Double = 48200.0
+    @Volatile
+    private var hasRecentTurnSignalInt = false
+    @Volatile
+    private var lastDoorCallbackMs = 0L
+
+    private var fallbackOdometerKm: Double = 0.0
+    private var tripOdometerKm: Double = 0.0
     private var lastSpeedIntegrationMs: Long = 0L
     private var lastOdometerPersistMs: Long = 0L
 
@@ -62,20 +77,18 @@ class TopwayCanRepository(
             isConnected = true,
             isSimulatorMode = true,
             speedKmh = 60,
-            engineRpm = 2450,
-            totalMileageKm = 48215.0,
+            rpm = 2100,
+            odometerKm = 124530.0,
             isUsingOdometerFallback = false,
-            waterTempC = 90,
-            ambientTempC = 23.5f,
-            oilTempC = 94f,
+            tripKm = 348.2,
+            coolantTempC = 90,
+            ambientTempC = 21.0f,
+            oilTempC = 88.0f,
             batteryVoltage = 14.2f,
-            fuelVolumeLiters = 36.5f,
-            avgFuelConsumption = 6.7f,
-            tripAvgFuelConsumption = 6.3f,
-            instantFuelConsumption = 5.4f,
-            rangeKm = 460f,
-            drivenDistanceKm = 24,
-            drivingTimeMinutes = 31,
+            fuelLiters = 34.0f,
+            rangeKm = 420f,
+            avgFuelKmL = 13.2f,
+            instantFuelKmL = 14.8f,
             headlightsOn = true
         )
     )
@@ -87,12 +100,26 @@ class TopwayCanRepository(
     private var simulatorEnabled: Boolean = false
 
     private val serviceCallback = object : CarServiceCallBack.Stub() {
+
         override fun onElectricVoltage(mVoltage: Float, mUnit: String?) {
-            updateReal {
-                it.copy(
-                    batteryVoltage = mVoltage,
-                    batteryVoltageUnit = mUnit?.ifBlank { "V" } ?: "V"
-                )
+            if (isValidFloat(mVoltage) && mVoltage > 0f) {
+                updateReal {
+                    it.copy(
+                        batteryVoltage = mVoltage,
+                        batteryVoltageUnit = mUnit?.ifBlank { "V" } ?: "V"
+                    )
+                }
+            }
+        }
+
+        override fun onOriginalCarVoltage(mVoltage: Float, mUnit: String?) {
+            if (isValidFloat(mVoltage) && mVoltage > 0f) {
+                updateReal {
+                    it.copy(
+                        batteryVoltage = mVoltage,
+                        batteryVoltageUnit = mUnit?.ifBlank { "V" } ?: "V"
+                    )
+                }
             }
         }
 
@@ -101,25 +128,26 @@ class TopwayCanRepository(
         }
 
         override fun onDrivingTime(mDrivingTime: Int) {
-            updateReal { it.copy(drivingTimeMinutes = mDrivingTime.coerceAtLeast(0)) }
+            if (mDrivingTime >= 0) {
+                updateReal { it.copy(drivingTimeMinutes = mDrivingTime) }
+            }
         }
 
         override fun onTotal_Mileage(mTotal_Mileage: Float, mUnit: String?) {
-            if (mTotal_Mileage > 0f) {
+            if (isValidFloat(mTotal_Mileage) && mTotal_Mileage > 0f) {
                 hasValidCanOdometer = true
                 updateReal {
                     it.copy(
-                        totalMileageKm = mTotal_Mileage.toDouble(),
-                        totalMileageUnit = mUnit?.ifBlank { "km" } ?: "km",
+                        odometerKm = mTotal_Mileage.toDouble(),
+                        odometerUnit = mUnit?.ifBlank { "km" } ?: "km",
                         isUsingOdometerFallback = false
                     )
                 }
             } else {
-                // CAN returned -1 or 0: keep using fallback odometer
                 hasValidCanOdometer = false
                 updateReal {
                     it.copy(
-                        totalMileageKm = fallbackOdometerKm,
+                        odometerKm = fallbackOdometerKm,
                         isUsingOdometerFallback = true
                     )
                 }
@@ -127,30 +155,35 @@ class TopwayCanRepository(
         }
 
         override fun onRecharge_Mileage(mRecharge_Mileage: Float, mUnit: String?) {
-            if (mRecharge_Mileage >= 0f) {
+            if (isValidFloat(mRecharge_Mileage) && mRecharge_Mileage >= 0f) {
                 updateReal { it.copy(rangeKm = mRecharge_Mileage) }
             }
         }
 
         override fun onAverage_Fuel_Consumption(mAverage_Fuel_Consumption: Float, mUnit: String?) {
-            if (mAverage_Fuel_Consumption >= 0f) {
-                updateReal {
-                    it.copy(
-                        avgFuelConsumption = mAverage_Fuel_Consumption,
-                        fuelConsumptionUnit = mUnit?.ifBlank { "L/100km" } ?: "L/100km"
-                    )
-                }
+            val kmL = toKmPerLiter(mAverage_Fuel_Consumption, mUnit) ?: return
+            updateReal { it.copy(avgFuelKmL = kmL) }
+        }
+
+        override fun onAverage_Fuel_Consumption_For_This_Drive(
+            mAverage_Fuel_Consumption: Float,
+            mUnit: String?
+        ) {
+            val kmL = toKmPerLiter(mAverage_Fuel_Consumption, mUnit) ?: return
+            updateReal { current ->
+                if (current.avgFuelKmL <= 0f) current.copy(avgFuelKmL = kmL) else current
             }
         }
 
         override fun onInstant_Fuel_Consumption(mInstant_Fuel_Consumption: Float, mUnit: String?) {
-            if (mInstant_Fuel_Consumption >= 0f) {
-                updateReal { it.copy(instantFuelConsumption = mInstant_Fuel_Consumption) }
-            }
+            val kmL = toKmPerLiter(mInstant_Fuel_Consumption, mUnit) ?: return
+            updateReal { it.copy(instantFuelKmL = kmL) }
         }
 
         override fun onGear_Information(mGear_Information: Int) {
-            updateReal { it.copy(gear = mGear_Information) }
+            if (mGear_Information >= 0) {
+                updateReal { it.copy(gear = mGear_Information) }
+            }
         }
 
         override fun onMain_Driving_Seat_Belt(mMain_Driving_Seat_Belt: Boolean) {
@@ -161,45 +194,65 @@ class TopwayCanRepository(
             updateReal { it.copy(passengerSeatbeltWarning = mCo_Pilot_Seat_Belt) }
         }
 
+        // VW Gol CAN polarity fix: inverted boolean so engaged/released reflects real lever state
         override fun onHandbrake(mHandbrake: Boolean) {
-            updateReal { it.copy(handbrakeEngaged = mHandbrake) }
+            updateReal { it.copy(handbrakeEngaged = !mHandbrake) }
         }
 
+        // VW Gol CAN fix: individual left/right callbacks arrive inverted relative to turn stalk
         override fun onLeft_Turn_Signal(mLeft_Turn_Signal: Boolean) {
-            updateReal { it.copy(leftTurnSignal = mLeft_Turn_Signal) }
+            if (!hasRecentTurnSignalInt) {
+                updateReal { it.copy(rightTurnSignal = mLeft_Turn_Signal) }
+            }
         }
 
         override fun onRight_Turn_Signal(mRight_Turn_Signal: Boolean) {
-            updateReal { it.copy(rightTurnSignal = mRight_Turn_Signal) }
+            if (!hasRecentTurnSignalInt) {
+                updateReal { it.copy(leftTurnSignal = mRight_Turn_Signal) }
+            }
         }
 
         override fun onDouble_flash(mDouble_flash: Boolean) {
-            updateReal { it.copy(hazardLights = mDouble_flash) }
+            updateReal {
+                it.copy(
+                    hazardLights = mDouble_flash,
+                    leftTurnSignal = if (mDouble_flash) true else it.leftTurnSignal,
+                    rightTurnSignal = if (mDouble_flash) true else it.rightTurnSignal
+                )
+            }
+        }
+
+        // Authoritative VW Gol turn signal mapping: 1=LEFT, 2=RIGHT, 3=HAZARD, 0/-1=OFF
+        override fun onTurn_Signal(mTurn_Signal: Int) {
+            hasRecentTurnSignalInt = true
+            applyTurnSignalCode(mTurn_Signal)
         }
 
         override fun onInstantaneous_Speed(mInstantaneous_Speed: Int) {
-            val safeSpeed = mInstantaneous_Speed.coerceIn(0, 320)
-            updateReal { it.copy(speedKmh = safeSpeed) }
+            if (mInstantaneous_Speed >= 0) {
+                updateReal { it.copy(speedKmh = mInstantaneous_Speed.coerceIn(0, 260)) }
+            }
         }
 
         override fun onEngine_Speed(mEngine_Speed: Int) {
-            val safeRpm = mEngine_Speed.coerceIn(0, 9000)
-            updateReal { it.copy(engineRpm = safeRpm) }
+            if (mEngine_Speed >= 0) {
+                updateReal { it.copy(rpm = mEngine_Speed.coerceIn(0, 8500)) }
+            }
         }
 
         override fun onWater_Temp(mWater_Temp: Int, mUnit: String?) {
-            if (mWater_Temp > -40) {
+            if (mWater_Temp != -1 && mWater_Temp > -40 && mWater_Temp < 200) {
                 updateReal {
                     it.copy(
-                        waterTempC = mWater_Temp,
-                        waterTempUnit = mUnit?.ifBlank { "°C" } ?: "°C"
+                        coolantTempC = mWater_Temp,
+                        coolantTempUnit = mUnit?.ifBlank { "°C" } ?: "°C"
                     )
                 }
             }
         }
 
         override fun onAmbient_Temp(mAmbient_Temp: Float, mUnit: String?) {
-            if (mAmbient_Temp > -50f && mAmbient_Temp < 85f) {
+            if (isValidFloat(mAmbient_Temp) && mAmbient_Temp > -50f && mAmbient_Temp < 85f) {
                 updateReal {
                     it.copy(
                         ambientTempC = mAmbient_Temp,
@@ -210,24 +263,21 @@ class TopwayCanRepository(
         }
 
         override fun onEngine_Oil_Temp(mEngine_Oil_Temp: Float, mUnit: String?) {
-            if (mEngine_Oil_Temp > -40f) {
+            if (isValidFloat(mEngine_Oil_Temp) && mEngine_Oil_Temp > -40f && mEngine_Oil_Temp < 220f) {
                 updateReal { it.copy(oilTempC = mEngine_Oil_Temp) }
             }
         }
 
         override fun onOil_Volume(mOil_Volume: Float, mUnit: String?) {
-            if (mOil_Volume >= 0f) {
+            if (isValidFloat(mOil_Volume) && mOil_Volume >= 0f) {
                 updateReal {
                     it.copy(
-                        fuelVolumeLiters = mOil_Volume,
-                        fuelVolumeUnit = mUnit?.ifBlank { "L" } ?: "L"
+                        fuelLiters = mOil_Volume,
+                        fuelUnit = mUnit?.ifBlank { "L" } ?: "L"
                     )
                 }
             }
         }
-
-        override fun onElectricity(mElectricity: Float) = Unit
-        override fun onCharging(mCharging: Int) = Unit
 
         override fun onVoltageWarning(mVoltageWarning: Boolean) {
             updateReal { it.copy(voltageWarning = mVoltageWarning) }
@@ -238,32 +288,41 @@ class TopwayCanRepository(
         }
 
         override fun onLeftFrontDoor(mLeftFrontDoor: Boolean) {
+            lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(leftFrontDoorOpen = mLeftFrontDoor) }
         }
 
         override fun onRightFrontDoor(mRightFrontDoor: Boolean) {
+            lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(rightFrontDoorOpen = mRightFrontDoor) }
         }
 
-        override fun onBackDoor(mBackDoor: Boolean) {
-            updateReal { it.copy(backDoorOpen = mBackDoor) }
-        }
-
         override fun onLeftRearDoor(mLeftFrontDoor: Boolean) {
+            lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(leftRearDoorOpen = mLeftFrontDoor) }
         }
 
         override fun onRightRearDoor(mRightFrontDoor: Boolean) {
+            lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(rightRearDoorOpen = mRightFrontDoor) }
         }
 
-        override fun onExpand(bundle: Bundle?) = Unit
-        override fun onOriginalCarVoltage(mVoltage: Float, mUnit: String?) {
-            if (mVoltage > 0f) {
-                updateReal { it.copy(batteryVoltage = mVoltage) }
-            }
+        override fun onBackDoor(mBackDoor: Boolean) {
+            lastDoorCallbackMs = System.currentTimeMillis()
+            updateReal { it.copy(backDoorOpen = mBackDoor) }
         }
 
+        override fun onOilWarning(mOilWarning: Boolean) {
+            updateReal { it.copy(oilWarning = mOilWarning) }
+        }
+
+        override fun onWashingFluidWarning(mWashingFluidWarning: Boolean) {
+            updateReal { it.copy(washingFluidWarning = mWashingFluidWarning) }
+        }
+
+        override fun onElectricity(mElectricity: Float) = Unit
+        override fun onCharging(mCharging: Int) = Unit
+        override fun onExpand(bundle: Bundle?) = Unit
         override fun onTransTemp(mTransTemp: Float, mUnit: String?) = Unit
         override fun onIntkeTemp(mIntkeTemp: Float, mUnit: String?) = Unit
         override fun onIntkePressure(mIntkePressure: Float, mUnit: String?) = Unit
@@ -282,17 +341,7 @@ class TopwayCanRepository(
         override fun onLRAngle(mLRAngle: Float, mUnit: String?) = Unit
         override fun onMaintenanceMileage(mMaintenanceMileage: Float, mUnit: String?) = Unit
         override fun onMaintenanceTime(mMaintenanceTime: String?) = Unit
-
-        override fun onOilWarning(mOilWarning: Boolean) {
-            updateReal { it.copy(oilWarning = mOilWarning) }
-        }
-
-        override fun onDrivenDistance(mDrivenDistance: Int, mUnit: String?) {
-            if (mDrivenDistance >= 0) {
-                updateReal { it.copy(drivenDistanceKm = mDrivenDistance) }
-            }
-        }
-
+        override fun onDrivenDistance(mDrivenDistance: Int, mUnit: String?) = Unit
         override fun onLFTireWarning(mTireWarningType: Int, mTireWarningValue: Int) = Unit
         override fun onRFTireWarning(mTireWarningType: Int, mTireWarningValue: Int) = Unit
         override fun onLRTireWarning(mTireWarningType: Int, mTireWarningValue: Int) = Unit
@@ -301,44 +350,15 @@ class TopwayCanRepository(
         override fun onRFTireTemp(mTireTemp: Int, mUnit: String?) = Unit
         override fun onLRTireTemp(mTireTemp: Int, mUnit: String?) = Unit
         override fun onRRTireTemp(mTireTemp: Int, mUnit: String?) = Unit
-
-        override fun onWashingFluidWarning(mWashingFluidWarning: Boolean) {
-            updateReal { it.copy(washingFluidWarning = mWashingFluidWarning) }
-        }
-
         override fun onRadar(
             mFLR: Int, mFCLR: Int, mFCRR: Int, mFRR: Int,
             mRightFR: Int, mRightCFR: Int, mRightCRR: Int, mRightRR: Int,
             mRRR: Int, mRCRR: Int, mRCLR: Int, mRLR: Int,
             mLeftRR: Int, mLeftCRR: Int, mLeftCFR: Int, mLeftFR: Int
         ) = Unit
-
         override fun onTrack(mTrack: Int) = Unit
-
-        override fun onTurn_Signal(mTurn_Signal: Int) {
-            updateReal {
-                it.copy(
-                    leftTurnSignal = mTurn_Signal == 1 || mTurn_Signal == 3,
-                    rightTurnSignal = mTurn_Signal == 2 || mTurn_Signal == 3
-                )
-            }
-        }
-
-        override fun onAverage_Fuel_Consumption_For_This_Drive(
-            mAverage_Fuel_Consumption: Float,
-            mUnit: String?
-        ) {
-            if (mAverage_Fuel_Consumption >= 0f) {
-                updateReal { it.copy(tripAvgFuelConsumption = mAverage_Fuel_Consumption) }
-            }
-        }
-
         override fun onExtendedInterface(bundle: Bundle?) = Unit
-        override fun onMileage_For_This_Drive(mMileage: Float, mUnit: String?) {
-            if (mMileage >= 0f) {
-                updateReal { it.copy(drivenDistanceKm = mMileage.toInt()) }
-            }
-        }
+        override fun onMileage_For_This_Drive(mMileage: Float, mUnit: String?) = Unit
     }
 
     private val connection = object : ServiceConnection {
@@ -353,17 +373,19 @@ class TopwayCanRepository(
                     aidl.registerCarServiceCallBack(serviceCallback)
                     aidl.getData()
                     aidl.requestData()
-                    pullInitialSnapshot(aidl)
+                    pollCarServiceOnce(aidl)
                 } catch (e: RemoteException) {
                     Log.e(TAG, "RemoteException initializing Topway CAN service", e)
                 } catch (e: SecurityException) {
                     Log.e(TAG, "SecurityException accessing Topway CAN service", e)
                 }
             }
+            startPollingLoop()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             Log.w(TAG, "Disconnected from Topway CarInfoService")
+            pollingJob?.cancel()
             carService = null
             isBound = false
             updateReal { it.copy(isConnected = false) }
@@ -372,6 +394,7 @@ class TopwayCanRepository(
 
         override fun onBindingDied(name: ComponentName?) {
             Log.w(TAG, "Topway CarInfoService binding died")
+            pollingJob?.cancel()
             carService = null
             isBound = false
             updateReal { it.copy(isConnected = false) }
@@ -381,59 +404,112 @@ class TopwayCanRepository(
 
     init {
         observePreferences()
-        startOdometerFallbackLoop()
+        startDistanceIntegrationLoop()
     }
 
     private fun observePreferences() {
         scope.launch {
             preferences.settingsFlow.collect { settings ->
-                simulatorEnabled = settings.simulatorEnabled
+                simulatorEnabled = settings.isSimulatorEnabled
+                tripOdometerKm = settings.tripOdometerKm
+
                 if (!hasValidCanOdometer) {
                     fallbackOdometerKm = settings.accumulatedOdometerKm
                     realState.update {
                         it.copy(
-                            totalMileageKm = fallbackOdometerKm,
+                            odometerKm = fallbackOdometerKm,
+                            tripKm = tripOdometerKm,
                             isUsingOdometerFallback = true
                         )
                     }
+                } else {
+                    realState.update { it.copy(tripKm = tripOdometerKm) }
                 }
+
+                simulatorState.update { it.copy(tripKm = settings.tripOdometerKm) }
                 emitEffectiveTelemetry()
             }
         }
     }
 
     /**
-     * Integrates distance (km/h * dt_hours) whenever real CAN total mileage is unavailable (-1 or 0).
+     * Backup polling loop every 250ms querying CarServiceAidl getters while bound,
+     * explicitly ignoring -1 sentinel values so valid callback readings are never overwritten.
      */
-    private fun startOdometerFallbackLoop() {
+    private fun startPollingLoop() {
+        pollingJob?.cancel()
+        pollingJob = scope.launch {
+            while (isActive) {
+                val aidl = carService
+                if (aidl != null && !simulatorEnabled) {
+                    pollCarServiceOnce(aidl)
+                }
+                delay(POLLING_INTERVAL_MS)
+            }
+        }
+    }
+
+    /**
+     * Integrates `speedKmh * dt` continuously for both Trip Odometer (`tripKm`)
+     * and fallback Total Odometer whenever CAN total mileage returns -1 or 0.
+     */
+    private fun startDistanceIntegrationLoop() {
         scope.launch {
             lastSpeedIntegrationMs = System.currentTimeMillis()
             lastOdometerPersistMs = lastSpeedIntegrationMs
             while (isActive) {
-                delay(1_000L)
+                delay(DISTANCE_INTEGRATION_MS)
                 val now = System.currentTimeMillis()
                 val dtHours = (now - lastSpeedIntegrationMs) / 3_600_000.0
                 lastSpeedIntegrationMs = now
 
-                if (!simulatorEnabled && !hasValidCanOdometer) {
-                    val speed = realState.value.speedKmh
-                    if (speed > 0 && dtHours > 0.0 && dtHours < 0.05) {
-                        fallbackOdometerKm += speed * dtHours
-                        realState.update {
+                if (dtHours <= 0.0 || dtHours > 0.05) continue
+
+                val speed = if (simulatorEnabled) simulatorState.value.speedKmh else realState.value.speedKmh
+                if (speed > 0) {
+                    val deltaKm = speed * dtHours
+                    tripOdometerKm += deltaKm
+
+                    if (simulatorEnabled) {
+                        simulatorState.update {
                             it.copy(
-                                totalMileageKm = fallbackOdometerKm,
-                                isUsingOdometerFallback = true
+                                tripKm = tripOdometerKm,
+                                odometerKm = it.odometerKm + deltaKm
                             )
                         }
-                        emitEffectiveTelemetry()
+                    } else {
+                        if (!hasValidCanOdometer) {
+                            fallbackOdometerKm += deltaKm
+                        }
+                        realState.update { current ->
+                            current.copy(
+                                tripKm = tripOdometerKm,
+                                odometerKm = if (hasValidCanOdometer) current.odometerKm else fallbackOdometerKm,
+                                isUsingOdometerFallback = !hasValidCanOdometer
+                            )
+                        }
+                    }
+                    emitEffectiveTelemetry()
 
-                        if (now - lastOdometerPersistMs >= ODOMETER_PERSIST_INTERVAL_MS) {
-                            lastOdometerPersistMs = now
+                    if (now - lastOdometerPersistMs >= ODOMETER_PERSIST_INTERVAL_MS) {
+                        lastOdometerPersistMs = now
+                        preferences.saveTripOdometerKm(tripOdometerKm)
+                        if (!simulatorEnabled && !hasValidCanOdometer) {
                             preferences.saveAccumulatedOdometerKm(fallbackOdometerKm)
                         }
                     }
                 }
             }
+        }
+    }
+
+    fun resetTripOdometer() {
+        tripOdometerKm = 0.0
+        realState.update { it.copy(tripKm = 0.0) }
+        simulatorState.update { it.copy(tripKm = 0.0) }
+        emitEffectiveTelemetry()
+        scope.launch {
+            preferences.resetTripOdometer()
         }
     }
 
@@ -446,7 +522,7 @@ class TopwayCanRepository(
             val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
             isBound = bound
             if (!bound) {
-                Log.w(TAG, "Topway CarInfoService not available on this device; will retry.")
+                Log.w(TAG, "Topway CarInfoService not available on this device; scheduling retry.")
                 scheduleReconnect()
             }
         } catch (e: SecurityException) {
@@ -458,6 +534,7 @@ class TopwayCanRepository(
 
     fun unbind() {
         reconnectJob?.cancel()
+        pollingJob?.cancel()
         val aidl = carService
         if (aidl != null) {
             try {
@@ -492,61 +569,169 @@ class TopwayCanRepository(
         }
     }
 
-    private fun pullInitialSnapshot(aidl: CarServiceAidl) {
+    private fun pollCarServiceOnce(aidl: CarServiceAidl) {
         try {
-            val mileageArr = aidl.total_Mileage
-            val mileage = mileageArr?.firstOrNull() ?: -1
-            if (mileage > 0) {
+            val speedRaw = aidl.instantaneous_Speed?.firstOrNull() ?: -1
+            val rpmRaw = aidl.engine_Speed
+            val waterRaw = aidl.water_Temp?.firstOrNull() ?: -1f
+            val mileageRaw = aidl.total_Mileage?.firstOrNull() ?: -1
+            val ambientRaw = aidl.ambient_Temp?.firstOrNull() ?: -1f
+            val oilTempRaw = aidl.engine_Oil_Temp?.firstOrNull() ?: -1f
+            val doorMask = aidl.door
+
+            val voltageRaw = aidl.electricVoltage
+            val fuelVolRaw = aidl.oil_Volume
+            val rangeRaw = aidl.recharge_Mileage?.firstOrNull() ?: -1
+            val avgFuelRaw = aidl.average_Fuel_Consumption
+            val instFuelRaw = aidl.instant_Fuel_Consumption
+            val handbrakeRaw = aidl.handbrake
+            val turnSignalRaw = aidl.turn_Signal
+            val leftTurnRaw = aidl.left_Turn_Signal
+            val rightTurnRaw = aidl.right_Turn_Signal
+            val hazardRaw = aidl.double_flash
+            val headlightRaw = aidl.headlight
+            val driverBeltRaw = aidl.main_Driving_Seat_Belt
+            val passBeltRaw = aidl.co_Pilot_Seat_Belt
+            val washerRaw = aidl.washingFluidWarning
+            val reverseRaw = aidl.carReverse
+            val voltageWarnRaw = aidl.voltageWarning
+            val oilWarnRaw = aidl.oilWarning
+
+            if (mileageRaw > 0) {
                 hasValidCanOdometer = true
             }
 
-            val speed = aidl.instantaneous_Speed?.firstOrNull()?.coerceIn(0, 320) ?: 0
-            val rpm = aidl.engine_Speed.coerceIn(0, 9000)
-            val water = aidl.water_Temp?.firstOrNull()?.toInt()
-            val ambient = aidl.ambient_Temp?.firstOrNull()
-            val oilTemp = aidl.engine_Oil_Temp?.firstOrNull()
-            val voltage = aidl.electricVoltage
-            val fuelVol = aidl.oil_Volume
-            val avgFuel = aidl.average_Fuel_Consumption
-            val instFuel = aidl.instant_Fuel_Consumption
-            val tripAvgFuel = aidl.average_Fuel_Consumption_For_This_Drive
-            val range = aidl.recharge_Mileage?.firstOrNull()?.toFloat()
-            val driven = aidl.drivenDistance?.firstOrNull()
+            val now = System.currentTimeMillis()
+            val canUseDoorMask = doorMask >= 0 && (now - lastDoorCallbackMs > 2_000L)
 
             updateReal { current ->
+                val newAvgKmL = toKmPerLiter(avgFuelRaw, null) ?: current.avgFuelKmL
+                val newInstKmL = toKmPerLiter(instFuelRaw, null) ?: current.instantFuelKmL
+
+                val (leftT, rightT, hazardT) = resolvePolledTurnSignals(
+                    turnSignalRaw = turnSignalRaw,
+                    leftTurnRaw = leftTurnRaw,
+                    rightTurnRaw = rightTurnRaw,
+                    hazardRaw = hazardRaw,
+                    current = current
+                )
+
                 current.copy(
-                    speedKmh = speed,
-                    engineRpm = rpm,
-                    totalMileageKm = if (mileage > 0) mileage.toDouble() else fallbackOdometerKm,
-                    isUsingOdometerFallback = mileage <= 0,
-                    waterTempC = if (water != null && water > -40) water else current.waterTempC,
-                    ambientTempC = if (ambient != null && ambient > -50f && ambient < 85f) ambient else current.ambientTempC,
-                    oilTempC = if (oilTemp != null && oilTemp > -40f) oilTemp else current.oilTempC,
-                    batteryVoltage = if (voltage > 0f) voltage else current.batteryVoltage,
-                    fuelVolumeLiters = if (fuelVol >= 0f) fuelVol else current.fuelVolumeLiters,
-                    avgFuelConsumption = if (avgFuel >= 0f) avgFuel else current.avgFuelConsumption,
-                    instantFuelConsumption = if (instFuel >= 0f) instFuel else current.instantFuelConsumption,
-                    tripAvgFuelConsumption = if (tripAvgFuel >= 0f) tripAvgFuel else current.tripAvgFuelConsumption,
-                    rangeKm = if (range != null && range >= 0f) range else current.rangeKm,
-                    drivenDistanceKm = if (driven != null && driven >= 0) driven else current.drivenDistanceKm,
-                    drivingTimeMinutes = aidl.drivingTime.coerceAtLeast(0),
-                    gear = aidl.gear_Information,
-                    handbrakeEngaged = aidl.handbrake == 1,
-                    headlightsOn = aidl.headlight == 1,
-                    driverSeatbeltWarning = aidl.main_Driving_Seat_Belt == 1,
-                    passengerSeatbeltWarning = aidl.co_Pilot_Seat_Belt == 1,
-                    leftTurnSignal = aidl.left_Turn_Signal == 1,
-                    rightTurnSignal = aidl.right_Turn_Signal == 1,
-                    hazardLights = aidl.double_flash == 1,
-                    reverseGear = aidl.carReverse == 1,
-                    voltageWarning = aidl.voltageWarning == 1,
-                    oilWarning = aidl.oilWarning == 1,
-                    washingFluidWarning = aidl.washingFluidWarning == 1
+                    speedKmh = if (speedRaw >= 0) speedRaw.coerceIn(0, 260) else current.speedKmh,
+                    rpm = if (rpmRaw >= 0) rpmRaw.coerceIn(0, 8500) else current.rpm,
+                    coolantTempC = if (isValidFloat(waterRaw) && waterRaw > -40f && waterRaw < 200f) {
+                        waterRaw.toInt()
+                    } else {
+                        current.coolantTempC
+                    },
+                    odometerKm = if (mileageRaw > 0) {
+                        mileageRaw.toDouble()
+                    } else if (!hasValidCanOdometer) {
+                        fallbackOdometerKm
+                    } else {
+                        current.odometerKm
+                    },
+                    isUsingOdometerFallback = !hasValidCanOdometer,
+                    ambientTempC = if (isValidFloat(ambientRaw) && ambientRaw > -50f && ambientRaw < 85f) {
+                        ambientRaw
+                    } else {
+                        current.ambientTempC
+                    },
+                    oilTempC = if (isValidFloat(oilTempRaw) && oilTempRaw > -40f && oilTempRaw < 220f) {
+                        oilTempRaw
+                    } else {
+                        current.oilTempC
+                    },
+                    batteryVoltage = if (isValidFloat(voltageRaw) && voltageRaw > 0f) voltageRaw else current.batteryVoltage,
+                    fuelLiters = if (isValidFloat(fuelVolRaw) && fuelVolRaw >= 0f) fuelVolRaw else current.fuelLiters,
+                    rangeKm = if (rangeRaw >= 0) rangeRaw.toFloat() else current.rangeKm,
+                    avgFuelKmL = newAvgKmL,
+                    instantFuelKmL = newInstKmL,
+                    // Inverted VW Gol handbrake polarity: 0 = engaged, 1 = released, -1 = ignore
+                    handbrakeEngaged = when (handbrakeRaw) {
+                        0 -> true
+                        1 -> false
+                        else -> current.handbrakeEngaged
+                    },
+                    headlightsOn = if (headlightRaw == 0 || headlightRaw == 1) headlightRaw == 1 else current.headlightsOn,
+                    driverSeatbeltWarning = if (driverBeltRaw == 0 || driverBeltRaw == 1) driverBeltRaw == 1 else current.driverSeatbeltWarning,
+                    passengerSeatbeltWarning = if (passBeltRaw == 0 || passBeltRaw == 1) passBeltRaw == 1 else current.passengerSeatbeltWarning,
+                    washingFluidWarning = if (washerRaw == 0 || washerRaw == 1) washerRaw == 1 else current.washingFluidWarning,
+                    reverseGear = if (reverseRaw == 0 || reverseRaw == 1) reverseRaw == 1 else current.reverseGear,
+                    voltageWarning = if (voltageWarnRaw == 0 || voltageWarnRaw == 1) voltageWarnRaw == 1 else current.voltageWarning,
+                    oilWarning = if (oilWarnRaw == 0 || oilWarnRaw == 1) oilWarnRaw == 1 else current.oilWarning,
+                    leftTurnSignal = leftT,
+                    rightTurnSignal = rightT,
+                    hazardLights = hazardT,
+                    leftFrontDoorOpen = if (canUseDoorMask) (doorMask and 0x01) != 0 else current.leftFrontDoorOpen,
+                    rightFrontDoorOpen = if (canUseDoorMask) (doorMask and 0x02) != 0 else current.rightFrontDoorOpen,
+                    leftRearDoorOpen = if (canUseDoorMask) (doorMask and 0x04) != 0 else current.leftRearDoorOpen,
+                    rightRearDoorOpen = if (canUseDoorMask) (doorMask and 0x08) != 0 else current.rightRearDoorOpen,
+                    backDoorOpen = if (canUseDoorMask) (doorMask and 0x10) != 0 else current.backDoorOpen
                 )
             }
+        } catch (e: RemoteException) {
+            Log.w(TAG, "RemoteException polling Topway CAN getters", e)
         } catch (e: Exception) {
-            Log.w(TAG, "Partial error reading initial Topway CAN snapshot", e)
+            Log.w(TAG, "Error polling Topway CAN getters: ${e.message}")
         }
+    }
+
+    private fun applyTurnSignalCode(code: Int) {
+        updateReal {
+            when (code) {
+                1 -> it.copy(leftTurnSignal = true, rightTurnSignal = false, hazardLights = false)
+                2 -> it.copy(leftTurnSignal = false, rightTurnSignal = true, hazardLights = false)
+                3 -> it.copy(leftTurnSignal = true, rightTurnSignal = true, hazardLights = true)
+                0, -1 -> it.copy(leftTurnSignal = false, rightTurnSignal = false, hazardLights = false)
+                else -> it
+            }
+        }
+    }
+
+    private fun resolvePolledTurnSignals(
+        turnSignalRaw: Int,
+        leftTurnRaw: Int,
+        rightTurnRaw: Int,
+        hazardRaw: Int,
+        current: CarTelemetryState
+    ): Triple<Boolean, Boolean, Boolean> {
+        if (turnSignalRaw in 0..3) {
+            return when (turnSignalRaw) {
+                1 -> Triple(true, false, false)
+                2 -> Triple(false, true, false)
+                3 -> Triple(true, true, true)
+                else -> Triple(false, false, false)
+            }
+        }
+        val hazard = if (hazardRaw == 0 || hazardRaw == 1) hazardRaw == 1 else current.hazardLights
+        if (hazard) return Triple(true, true, true)
+
+        // Swapped left/right getter fallback for VW Gol when getTurn_Signal() returns -1
+        val left = if (rightTurnRaw == 0 || rightTurnRaw == 1) rightTurnRaw == 1 else current.leftTurnSignal
+        val right = if (leftTurnRaw == 0 || leftTurnRaw == 1) leftTurnRaw == 1 else current.rightTurnSignal
+        return Triple(left, right, false)
+    }
+
+    private fun isValidFloat(value: Float): Boolean {
+        return !value.isNaN() && !value.isInfinite() && value != -1f
+    }
+
+    /**
+     * Converts fuel consumption reported by CAN to km/L.
+     * - Ignores -1 or <= 0 values.
+     * - Keeps km/L values directly when unit specifies km/L.
+     * - Converts L/100km to km/L via `100f / value`.
+     */
+    private fun toKmPerLiter(rawValue: Float, unit: String?): Float? {
+        if (!isValidFloat(rawValue) || rawValue <= 0.1f) return null
+        val u = unit?.lowercase().orEmpty()
+        val kmL = if (u.contains("km/l")) {
+            rawValue
+        } else {
+            100f / rawValue
+        }
+        return kmL.coerceIn(0f, 99.9f)
     }
 
     private fun updateReal(transform: (CarTelemetryState) -> CarTelemetryState) {

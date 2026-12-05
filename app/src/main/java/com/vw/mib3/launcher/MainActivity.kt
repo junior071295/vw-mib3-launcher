@@ -24,7 +24,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.vw.mib3.launcher.data.navigation.NavigationNotificationListenerService
+import com.vw.mib3.launcher.data.media.MediaNotificationListener
 import com.vw.mib3.launcher.ui.components.AudioReactiveGlow
 import com.vw.mib3.launcher.ui.components.BottomDock
 import com.vw.mib3.launcher.ui.components.DotGridBackground
@@ -83,7 +83,9 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     notificationAccessGranted = notificationAccessGranted.value,
                     audioPermissionGranted = audioPermissionGranted.value,
-                    onLaunchZLink = ::launchZLinkApp,
+                    onLaunchZLink = { launchExternalPackage(ZLINK_PACKAGE, "ZLink (CarPlay / Android Auto)") },
+                    onLaunchGoogleMaps = { launchExternalPackage(GOOGLE_MAPS_PACKAGE, "Google Maps") },
+                    onLaunchWaze = { launchExternalPackage(WAZE_PACKAGE, "Waze") },
                     onOpenFactoryCanSettings = ::openFactoryTopwayCanSettings,
                     onOpenAndroidSettings = ::openAndroidSettings,
                     onOpenNotificationSettings = ::openNotificationListenerSettings,
@@ -107,7 +109,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshPermissionStates() {
         notificationAccessGranted.value =
-            NavigationNotificationListenerService.isPermissionGranted(this)
+            MediaNotificationListener.isPermissionGranted(this)
         audioPermissionGranted.value = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -122,8 +124,8 @@ class MainActivity : ComponentActivity() {
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
-    private fun launchZLinkApp() {
-        val launchIntent = packageManager.getLaunchIntentForPackage(ZLINK_PACKAGE)
+    private fun launchExternalPackage(packageName: String, displayName: String) {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         if (launchIntent != null) {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             try {
@@ -131,14 +133,14 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 Toast.makeText(
                     this,
-                    "No se pudo abrir ZLink (${e.localizedMessage})",
+                    "No se pudo abrir $displayName (${e.localizedMessage})",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         } else {
             Toast.makeText(
                 this,
-                "ZLink (CarPlay / Android Auto) no está instalado en este dispositivo",
+                "$displayName no está instalado en este dispositivo",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -199,6 +201,8 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val ZLINK_PACKAGE = "com.zjinnova.zlink"
+        private const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
+        private const val WAZE_PACKAGE = "com.waze"
     }
 }
 
@@ -208,6 +212,8 @@ private fun VwMib3LauncherRoot(
     notificationAccessGranted: Boolean,
     audioPermissionGranted: Boolean,
     onLaunchZLink: () -> Unit,
+    onLaunchGoogleMaps: () -> Unit,
+    onLaunchWaze: () -> Unit,
     onOpenFactoryCanSettings: () -> Unit,
     onOpenAndroidSettings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
@@ -228,7 +234,7 @@ private fun VwMib3LauncherRoot(
         // Layer 1: Deep black (#080808) + subtle dark dot-grid (#1A1A1A)
         DotGridBackground(modifier = Modifier.fillMaxSize())
 
-        // Layer 2: Bottom crimson (#D50000) audio-reactive / breathing glow
+        // Layer 2: Bottom & perimeter crimson (#D50000) audio-reactive / breathing glow
         AudioReactiveGlow(
             audioState = audioState,
             isMusicPlaying = nowPlaying.isPlaying,
@@ -248,13 +254,19 @@ private fun VwMib3LauncherRoot(
                         telemetry = telemetry,
                         navigation = navigation,
                         nowPlaying = nowPlaying,
+                        notificationAccessGranted = notificationAccessGranted,
                         onPreviousTrack = viewModel::onPreviousTrack,
                         onPlayPause = viewModel::onPlayPause,
-                        onNextTrack = viewModel::onNextTrack
+                        onNextTrack = viewModel::onNextTrack,
+                        onOpenZLink = onLaunchZLink,
+                        onOpenGoogleMaps = onLaunchGoogleMaps,
+                        onOpenWaze = onLaunchWaze,
+                        onOpenNotificationSettings = onOpenNotificationSettings
                     )
 
                     DockTab.CLUSTER -> ClusterScreen(
-                        telemetry = telemetry
+                        telemetry = telemetry,
+                        onResetTrip = viewModel::resetTripOdometer
                     )
 
                     DockTab.SERVICIOS -> ServicesScreen(

@@ -21,6 +21,7 @@
         <package android:name="com.tw.carinfoservice" />
         <package android:name="com.zjinnova.zlink" />
         <package android:name="com.tw.car" />
+        <package android:name="com.tw.bt" />
         <package android:name="com.google.android.apps.maps" />
         <package android:name="com.waze" />
     </queries>
@@ -53,9 +54,9 @@
             </intent-filter>
         </activity>
 
-        <!-- Real-time Google Maps / Waze Navigation & MediaSession bridge -->
+        <!-- Real-time ZLink (Android Auto / CarPlay), Google Maps, Waze & MediaSession bridge -->
         <service
-            android:name=".data.navigation.NavigationNotificationListenerService"
+            android:name=".data.media.MediaNotificationListener"
             android:exported="true"
             android:label="@string/notification_listener_label"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
