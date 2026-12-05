@@ -18,8 +18,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * WorkManager CoroutineWorker constrained strictly to NetworkType.UNMETERED (Wi-Fi only,
- * never mobile data). Processes all PENDING tracks in Room, fetches animated MP4 artwork
- * via MotionArtworkFetcher, and updates each track to CACHED or UNAVAILABLE.
+ * never mobile data). Automatically wakes up when Wi-Fi becomes available and caches
+ * all PENDING Apple Music animated MP4 covers into internal storage.
  */
 class MotionArtworkWorker(
     appContext: Context,
@@ -35,7 +35,7 @@ class MotionArtworkWorker(
             return Result.success()
         }
 
-        Log.i(TAG, "Processing ${pendingTracks.size} pending animated covers over Wi-Fi")
+        Log.i(TAG, "Processing ${pendingTracks.size} pending Apple Music motion covers over Wi-Fi")
         var hadTransientError = false
 
         for (track in pendingTracks) {
@@ -76,7 +76,7 @@ class MotionArtworkWorker(
         private const val TAG = "MotionArtworkWorker"
         private const val UNIQUE_WORK_NAME = "vw_mib3_wifi_motion_artwork_sync"
 
-        fun enqueueWifiOnlySync(context: Context) {
+        fun enqueueWifiOnlySync(context: Context, replaceExisting: Boolean = false) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.UNMETERED)
                 .setRequiresStorageNotLow(true)
@@ -84,12 +84,18 @@ class MotionArtworkWorker(
 
             val request = OneTimeWorkRequestBuilder<MotionArtworkWorker>()
                 .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES)
                 .build()
+
+            val policy = if (replaceExisting) {
+                ExistingWorkPolicy.REPLACE
+            } else {
+                ExistingWorkPolicy.KEEP
+            }
 
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 UNIQUE_WORK_NAME,
-                ExistingWorkPolicy.KEEP,
+                policy,
                 request
             )
         }

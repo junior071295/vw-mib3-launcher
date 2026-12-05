@@ -4,13 +4,16 @@
     <!-- Topway TS10 CAN Bus AIDL permission -->
     <uses-permission android:name="com.tw.carinfoservice.permission.USE_AIDL" />
 
-    <!-- Network & Connectivity for Maintenance HTTP POST, Wi-Fi artwork cache, and status bar -->
+    <!-- Network & Connectivity for Maintenance HTTP POST, Wi-Fi artwork cache, OTA updates, and status bar -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
 
-    <!-- Audio Visualizer API for reactive bottom crimson glow -->
+    <!-- In-place APK self-update permission (Android 8–10) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- Audio Visualizer API & Spatial DSP for reactive bottom crimson glow -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
@@ -20,10 +23,12 @@
     <queries>
         <package android:name="com.tw.carinfoservice" />
         <package android:name="com.zjinnova.zlink" />
+        <package android:name="com.zjinnova.zlink5" />
         <package android:name="com.tw.car" />
         <package android:name="com.tw.bt" />
         <package android:name="com.google.android.apps.maps" />
         <package android:name="com.waze" />
+        <package android:name="com.google.android.projection.gearhead" />
     </queries>
 
     <application
@@ -64,6 +69,17 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- FileProvider for in-place GitHub Release APK installer -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

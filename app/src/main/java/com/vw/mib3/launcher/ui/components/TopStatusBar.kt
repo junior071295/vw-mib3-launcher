@@ -2,6 +2,7 @@ package com.vw.mib3.launcher.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothDisabled
 import androidx.compose.material.icons.filled.SignalCellular4Bar
 import androidx.compose.material.icons.filled.SignalCellularOff
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
@@ -36,16 +38,18 @@ import com.vw.mib3.launcher.ui.theme.VwColors
 import kotlin.math.roundToInt
 
 /**
- * 36dp VW MIB3 OEM top status bar matching the reference design:
- * - Left: Clean white Volkswagen emblem (plus subtle SIM badge only when Simulator Mode is active)
- * - Right: Cellular signal / 4G LTE, Wi-Fi, Bluetooth, real CAN ambient temp (with weather fallback),
- *   vertical separator, and digital clock.
- * - Bottom edge: Crisp thin GTI crimson red hairline.
+ * 36dp VW MIB3 OEM top status bar:
+ * - Left: Clean white VW emblem (plus subtle SIM or Update Available badge when active)
+ * - Right: Cellular signal / LTE, Wi-Fi, Bluetooth, real CAN ambient temp (with weather fallback),
+ *   vertical separator, and 12h digital clock.
+ * - Bottom edge: Crisp thin GTI crimson hairline.
  */
 @Composable
 fun TopStatusBar(
     telemetry: CarTelemetryState,
     systemStatus: SystemStatusState,
+    hasUpdateAvailable: Boolean = false,
+    onUpdateBadgeClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val ambientTemp = telemetry.ambientTempC ?: systemStatus.fallbackWeatherTempC
@@ -69,7 +73,7 @@ fun TopStatusBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Left: Pure white VW emblem
+            // Left: Pure white VW emblem + optional SIM / OTA update indicator
             Row(verticalAlignment = Alignment.CenterVertically) {
                 VwLogo(size = 24.dp, tint = VwColors.PureWhite)
                 if (telemetry.isSimulatorMode) {
@@ -90,9 +94,36 @@ fun TopStatusBar(
                         )
                     }
                 }
+                if (hasUpdateAvailable) {
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(VwColors.GtiRed.copy(alpha = 0.28f))
+                            .border(1.dp, VwColors.GtiRed, RoundedCornerShape(3.dp))
+                            .clickable(onClick = onUpdateBadgeClick)
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = "Actualización disponible",
+                            tint = VwColors.PureWhite,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "ACTUALIZACIÓN",
+                            color = VwColors.PureWhite,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.9.sp
+                        )
+                    }
+                }
             }
 
-            // Right: Signal + 4G LTE, Wi-Fi, Bluetooth, Ambient Temp, Separator, Clock
+            // Right: Signal + LTE, Wi-Fi, Bluetooth, Ambient Temp, Separator, Clock
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)

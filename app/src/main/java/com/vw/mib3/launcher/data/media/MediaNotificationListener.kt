@@ -12,6 +12,12 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.RemoteViews
+import android.widget.TextView
 import com.vw.mib3.launcher.data.navigation.ManeuverDirection
 import com.vw.mib3.launcher.data.navigation.NavigationRepository
 import com.vw.mib3.launcher.data.navigation.NavigationState
@@ -20,14 +26,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Shared state bridge for projection/ZLink media notifications observed by MediaNotificationListener.
+ * Shared state bridge for ZLink / Android Auto / CarPlay / Bluetooth media & navigation
+ * coming from either MediaNotificationListener or TopwayProjectionReceiver broadcasts.
  */
 object ProjectionMediaBridge {
     private val _notificationMedia = MutableStateFlow<NotificationMediaSnapshot?>(null)
     val notificationMedia: StateFlow<NotificationMediaSnapshot?> = _notificationMedia.asStateFlow()
 
+    private val _bridgeDebug = MutableStateFlow("Bridge: sin eventos de ZLink/Notificaciones aún")
+    val bridgeDebug: StateFlow<String> = _bridgeDebug.asStateFlow()
+
     fun update(snapshot: NotificationMediaSnapshot?) {
         _notificationMedia.value = snapshot
+    }
+
+    fun updateDebug(message: String) {
+        _bridgeDebug.value = message
     }
 }
 
@@ -35,20 +49,18 @@ object ProjectionMediaBridge {
  * Unified NotificationListenerService handling priority-based extraction for:
  *
  * 1. NAVIGATION:
- *    - Priority 1: `com.zjinnova.zlink` (Android Auto / CarPlay navigation cues)
- *    - Priority 2: System navigation apps (`com.google.android.apps.maps`, `com.waze`, or any CATEGORY_NAVIGATION)
+ *    - Priority 1: ZLink / Android Auto / CarPlay (`zlink`, `carlink`, `speedplay`, `gearhead`)
+ *    - Priority 2: System navigation apps (`com.google.android.apps.maps`, `com.waze`, `CATEGORY_NAVIGATION`)
+ *    - Supports Android 10 custom RemoteViews extraction (critical for Google Maps / Waze / ZLink on API 29!).
  *
  * 2. NOW PLAYING:
- *    - Exposes ZLink / projection media notifications via ProjectionMediaBridge and enables
- *      MediaSessionManager.getActiveSessions(...) access for MediaSessionRepository.
+ *    - Bridges ZLink / projection media notifications into ProjectionMediaBridge and enables
+ *      MediaSessionManager.getActiveSessions(...) access.
  */
 class MediaNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "MediaNotificationListener"
-        const val PKG_ZLINK = "com.zjinnova.zlink"
-        const val PKG_ANDROID_AUTO = "com.google.android.projection.gearhead"
-        const val PKG_TOPWAY_BT = "com.tw.bt"
         const val PKG_GOOGLE_MAPS = "com.google.android.apps.maps"
         const val PKG_WAZE = "com.waze"
 
@@ -77,12 +89,31 @@ class MediaNotificationListener : NotificationListenerService() {
             return enabledListeners.contains(expected) ||
                 enabledListeners.contains(context.packageName)
         }
+
+        fun requestRebindIfPermitted(context: Context) {
+            if (!isPermissionGranted(context)) return
+            try {
+                requestRebind(ComponentName(context, MediaNotificationListener::class.java))
+            } catch (_: Exception) {
+            }
+        }
+
+        fun isProjectionPackage(pkg: String): Boolean {
+            val l = pkg.lowercase()
+            return l.contains("zlink") ||
+                l.contains("carlink") ||
+                l.contains("speedplay") ||
+                l.contains("projection.gearhead") ||
+                l.startsWith("com.tw.bt") ||
+                l.contains("btmusic")
+        }
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "MediaNotificationListener connected")
         NavigationRepository.setListenerConnected(true)
+        ProjectionMediaBridge.updateDebug("Listener: conectado")
         recomputeAllActiveNotifications()
     }
 
@@ -90,6 +121,7 @@ class MediaNotificationListener : NotificationListenerService() {
         super.onListenerDisconnected()
         NavigationRepository.setListenerConnected(false)
         ProjectionMediaBridge.update(null)
+        ProjectionMediaBridge.updateDebug("Listener: desconectado")
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -109,12 +141,10 @@ class MediaNotificationListener : NotificationListenerService() {
         }
 
         // --- 1. NAVIGATION PRIORITY ---
-        // Priority 1: ZLink / Android Auto navigation notification
         val zlinkNav = active
-            .filter { it.packageName == PKG_ZLINK || it.packageName == PKG_ANDROID_AUTO }
+            .filter { isProjectionPackage(it.packageName) }
             .firstNotNullOfOrNull { parseNavigationCandidate(it, isProjection = true) }
 
-        // Priority 2: System navigation apps (Google Maps, Waze, or CATEGORY_NAVIGATION)
         val systemNav = if (zlinkNav == null) {
             active
                 .filter {
@@ -131,19 +161,26 @@ class MediaNotificationListener : NotificationListenerService() {
         if (resolvedNav != null) {
             NavigationRepository.updateLiveNavigation(resolvedNav)
         } else {
-            NavigationRepository.clearLiveNavigation()
+            // Only clear if the current live route came from a notification (don't wipe active ZLink broadcast nav)
+            val currentNav = NavigationRepository.navigationState.value
+            if (currentNav.hasActiveRoute && !currentNav.sourceApp.contains("Broadcast", ignoreCase = true)) {
+                NavigationRepository.clearLiveNavigation()
+            }
         }
 
         // --- 2. PROJECTION / ZLINK MEDIA NOTIFICATION BRIDGE ---
         val zlinkMedia = active
-            .filter {
-                it.packageName == PKG_ZLINK ||
-                    it.packageName == PKG_ANDROID_AUTO ||
-                    it.packageName.startsWith(PKG_TOPWAY_BT)
-            }
+            .filter { isProjectionPackage(it.packageName) }
             .firstNotNullOfOrNull { parseProjectionMediaCandidate(it) }
 
-        ProjectionMediaBridge.update(zlinkMedia)
+        if (zlinkMedia != null) {
+            ProjectionMediaBridge.update(zlinkMedia)
+        }
+
+        val pkgsSummary = active.map { it.packageName }.distinct().take(4).joinToString(", ")
+        ProjectionMediaBridge.updateDebug(
+            "Listener OK | notifs=${active.size} [$pkgsSummary] | nav=${resolvedNav?.sourceApp ?: "none"}"
+        )
     }
 
     private fun parseNavigationCandidate(
@@ -151,13 +188,26 @@ class MediaNotificationListener : NotificationListenerService() {
         isProjection: Boolean
     ): NavigationState? {
         val notification = sbn.notification ?: return null
-        val extras = notification.extras ?: return null
+        val extras = notification.extras
 
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
-        val combined = listOf(title, text, subText, bigText).filter { it.isNotBlank() }.joinToString(" · ")
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+        val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+
+        // Extract Android 10 custom RemoteViews text lines (Google Maps / Waze / ZLink often use RemoteViews!)
+        val rvExtraction = extractFromRemoteViews(notification)
+        val allTexts = buildList {
+            if (title.isNotBlank()) add(title)
+            if (text.isNotBlank()) add(text)
+            if (subText.isNotBlank()) add(subText)
+            if (bigText.isNotBlank()) add(bigText)
+            rvExtraction.texts.forEach { t ->
+                if (t.isNotBlank() && none { it.equals(t, ignoreCase = true) }) add(t)
+            }
+        }
+
+        val combined = allTexts.joinToString(" · ")
         if (combined.isBlank()) return null
 
         val hasDistance = DISTANCE_REGEX.find(combined) != null
@@ -165,50 +215,61 @@ class MediaNotificationListener : NotificationListenerService() {
         val isNavCategory = notification.category == Notification.CATEGORY_NAVIGATION
 
         if (isProjection) {
-            // Avoid mistaking ZLink's persistent "Connected" or music notification for navigation
             if (!isNavCategory && !hasDistance && !hasNavKeywords) return null
         } else {
             if (!isNavCategory && !sbn.isOngoing && !hasDistance) return null
-            // Skip generic Maps promo notifications lacking distance/turn cues
             if (!hasDistance && !hasNavKeywords && !isNavCategory) return null
         }
 
-        val sourceLabel = when (sbn.packageName) {
-            PKG_ZLINK -> "Android Auto / CarPlay"
-            PKG_ANDROID_AUTO -> "Android Auto"
-            PKG_WAZE -> "Waze"
-            PKG_GOOGLE_MAPS -> "Google Maps"
+        val sourceLabel = when {
+            sbn.packageName.contains("zlink", ignoreCase = true) -> "Android Auto / CarPlay"
+            sbn.packageName.contains("gearhead", ignoreCase = true) -> "Android Auto"
+            sbn.packageName == PKG_WAZE -> "Waze"
+            sbn.packageName == PKG_GOOGLE_MAPS -> "Google Maps"
             else -> resolveAppLabel(sbn.packageName)
         }
 
-        val distanceMatch = DISTANCE_REGEX.find(title) ?: DISTANCE_REGEX.find(text)
+        val distanceMatch = allTexts.firstNotNullOfOrNull { DISTANCE_REGEX.find(it) }
         val distanceText = distanceMatch?.value?.let {
             if (it.startsWith("En ", ignoreCase = true)) it else "En $it"
         } ?: "Continúe"
 
-        val streetInstruction = when {
-            text.isNotBlank() && !text.equals(distanceMatch?.value, ignoreCase = true) -> text
-            title.isNotBlank() && distanceMatch != null ->
-                title.replace(distanceMatch.value, "").trim(' ', '-', '·', '•')
-            else -> title
-        }.ifBlank { "Siga la ruta activa" }
+        // Find the cleanest street/instruction line (excluding pure distance/ETA lines)
+        val streetInstruction = allTexts.firstOrNull { line ->
+            val cleaned = distanceMatch?.let { line.replace(it.value, "").trim(' ', '-', '·', '•') } ?: line
+            cleaned.length >= 3 &&
+                !cleaned.matches(Regex("""^\d+\s*(min|h|hr|km|m)$""", RegexOption.IGNORE_CASE)) &&
+                !cleaned.contains("Exit navigation", ignoreCase = true) &&
+                !cleaned.contains("Salir de la navegación", ignoreCase = true)
+        }?.let { line ->
+            if (distanceMatch != null && line.contains(distanceMatch.value)) {
+                val stripped = line.replace(distanceMatch.value, "").trim(' ', '-', '·', '•')
+                stripped.ifBlank { line }
+            } else {
+                line
+            }
+        } ?: "Siga la ruta activa"
 
-        val metaSource = listOf(subText, bigText, text).joinToString(" ")
-        val durationText = DURATION_REGEX.find(metaSource)?.value.orEmpty()
-        val etaTime = ETA_TIME_REGEX.find(metaSource)?.value.orEmpty()
+        val durationText = DURATION_REGEX.find(combined)?.value.orEmpty()
+        val etaTime = ETA_TIME_REGEX.find(combined)?.value.orEmpty()
         val etaDisplay = when {
             durationText.isNotBlank() -> durationText
             etaTime.isNotBlank() -> etaTime
             else -> "--"
         }
 
-        val destination = subText
-            .split("·", "•", "-")
+        val destination = allTexts
+            .flatMap { it.split("·", "•", "-") }
             .map { it.trim() }
-            .lastOrNull { it.length > 2 && !it.contains(":") && !it.endsWith("min", ignoreCase = true) }
-            ?: sourceLabel
+            .lastOrNull {
+                it.length > 2 &&
+                    !it.contains(":") &&
+                    !it.endsWith("min", ignoreCase = true) &&
+                    !it.equals(streetInstruction, ignoreCase = true) &&
+                    DISTANCE_REGEX.find(it) == null
+            } ?: sourceLabel
 
-        val maneuverBitmap = extractLargeBitmap(notification)
+        val maneuverBitmap = extractLargeBitmap(notification) ?: rvExtraction.primaryBitmap
 
         return NavigationState(
             hasActiveRoute = true,
@@ -218,19 +279,18 @@ class MediaNotificationListener : NotificationListenerService() {
             etaText = etaDisplay,
             remainingTimeText = etaTime,
             destinationText = destination,
-            maneuver = inferManeuver("$title $text $bigText"),
+            maneuver = inferManeuver(combined),
             maneuverBitmap = maneuverBitmap
         )
     }
 
     private fun parseProjectionMediaCandidate(sbn: StatusBarNotification): NotificationMediaSnapshot? {
         val notification = sbn.notification ?: return null
-        val extras = notification.extras ?: return null
+        val extras = notification.extras
 
-        // Skip navigation notifications
         if (notification.category == Notification.CATEGORY_NAVIGATION) return null
 
-        val hasMediaTemplate = extras.containsKey(Notification.EXTRA_MEDIA_SESSION) ||
+        val hasMediaTemplate = (extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true) ||
             notification.category == Notification.CATEGORY_TRANSPORT
         val actions = notification.actions.orEmpty()
         val hasTransportActions = actions.any { act ->
@@ -239,16 +299,22 @@ class MediaNotificationListener : NotificationListenerService() {
                 t.contains("next") || t.contains("siguiente") || t.contains("prev")
         }
 
-        if (!hasMediaTemplate && !hasTransportActions) return null
+        val rv = extractFromRemoteViews(notification)
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            .ifBlank { rv.texts.getOrNull(0).orEmpty() }
+        val artist = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            .ifBlank { rv.texts.getOrNull(1).orEmpty() }
+        val album = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
 
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val artist = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        val album = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+        if (!hasMediaTemplate && !hasTransportActions && artist.isBlank()) return null
         if (title.isBlank()) return null
 
-        // Ignore generic connection status notifications
         val lowerTitle = title.lowercase()
-        if (lowerTitle.contains("zlink") && artist.isBlank()) return null
+        if ((lowerTitle.contains("zlink") || lowerTitle.contains("connected") || lowerTitle.contains("conectado")) &&
+            artist.isBlank()
+        ) {
+            return null
+        }
 
         var prevIntent: PendingIntent? = null
         var playPauseIntent: PendingIntent? = null
@@ -269,7 +335,6 @@ class MediaNotificationListener : NotificationListenerService() {
                     isPlaying = false
                 }
                 else -> {
-                    // Positional fallback if action titles are blank icons (0=prev, 1=play/pause, 2=next)
                     if (actions.size >= 3) {
                         when (idx) {
                             0 -> if (prevIntent == null) prevIntent = action.actionIntent
@@ -282,9 +347,9 @@ class MediaNotificationListener : NotificationListenerService() {
         }
 
         val sourceLabel = when {
-            sbn.packageName == PKG_ZLINK -> "Android Auto / CarPlay"
-            sbn.packageName == PKG_ANDROID_AUTO -> "Android Auto"
-            sbn.packageName.startsWith(PKG_TOPWAY_BT) -> "Bluetooth Audio"
+            sbn.packageName.contains("zlink", ignoreCase = true) -> "Android Auto / CarPlay"
+            sbn.packageName.contains("gearhead", ignoreCase = true) -> "Android Auto"
+            sbn.packageName.startsWith("com.tw.bt", ignoreCase = true) -> "Bluetooth Audio"
             else -> "ZLink"
         }
 
@@ -294,12 +359,57 @@ class MediaNotificationListener : NotificationListenerService() {
             title = title,
             artist = artist.ifBlank { sourceLabel },
             album = album,
-            artwork = extractLargeBitmap(notification),
+            artwork = extractLargeBitmap(notification) ?: rv.primaryBitmap,
             isPlaying = isPlaying,
             prevIntent = prevIntent,
             playPauseIntent = playPauseIntent,
             nextIntent = nextIntent
         )
+    }
+
+    private data class RemoteViewsData(
+        val texts: List<String> = emptyList(),
+        val primaryBitmap: Bitmap? = null
+    )
+
+    @Suppress("DEPRECATION")
+    private fun extractFromRemoteViews(notification: Notification): RemoteViewsData {
+        val remoteViews: RemoteViews = notification.bigContentView ?: notification.contentView
+            ?: return RemoteViewsData()
+
+        return try {
+            val container = FrameLayout(this)
+            val inflated = remoteViews.apply(this, container)
+            val texts = mutableListOf<String>()
+            var bitmap: Bitmap? = null
+
+            fun traverse(view: View) {
+                when (view) {
+                    is TextView -> {
+                        val str = view.text?.toString()?.trim().orEmpty()
+                        if (str.isNotBlank()) texts += str
+                    }
+                    is ImageView -> {
+                        if (bitmap == null) {
+                            val d = view.drawable
+                            if (d is BitmapDrawable && d.bitmap != null && d.bitmap.width >= 32) {
+                                bitmap = d.bitmap
+                            }
+                        }
+                    }
+                    is ViewGroup -> {
+                        for (i in 0 until view.childCount) {
+                            traverse(view.getChildAt(i))
+                        }
+                    }
+                }
+            }
+
+            traverse(inflated)
+            RemoteViewsData(texts = texts, primaryBitmap = bitmap)
+        } catch (_: Throwable) {
+            RemoteViewsData()
+        }
     }
 
     private fun extractLargeBitmap(notification: Notification): Bitmap? {
@@ -327,7 +437,8 @@ class MediaNotificationListener : NotificationListenerService() {
         return l.contains("gira") || l.contains("incorp") || l.contains("glorieta") ||
             l.contains("rotonda") || l.contains("contin") || l.contains("salida") ||
             l.contains("turn ") || l.contains("merge") || l.contains("head ") ||
-            l.contains("roundabout") || l.contains("av.") || l.contains("blvd")
+            l.contains("roundabout") || l.contains("av.") || l.contains("blvd") ||
+            l.contains("calle ") || l.contains("hacia ")
     }
 
     private fun inferManeuver(text: String): ManeuverDirection {

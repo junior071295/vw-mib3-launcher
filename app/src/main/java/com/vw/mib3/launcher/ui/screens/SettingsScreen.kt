@@ -26,8 +26,10 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -49,19 +51,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vw.mib3.launcher.BuildConfig
 import com.vw.mib3.launcher.data.can.CarTelemetryState
 import com.vw.mib3.launcher.data.prefs.LauncherSettings
+import com.vw.mib3.launcher.data.update.ReleaseInfo
+import com.vw.mib3.launcher.data.update.UpdateStatus
 import com.vw.mib3.launcher.ui.components.MibPanel
 import com.vw.mib3.launcher.ui.theme.VwColors
 import com.vw.mib3.launcher.viewmodel.ArtworkCacheSummary
+import java.io.File
 import java.util.Locale
 
 /**
- * Settings & CAN Bus Simulator Screen:
- * - Left: Server URL, Manual Base Odometer Fallback, Factory Topway CAN Settings (`com.tw.car/.VWActivitySeting`),
- *   Android Settings, Notification Listener & Audio Visualizer permissions, Wi-Fi Motion Artwork cache status.
- * - Right: Simulator Mode toggle (OFF by default) with live sliders & switches for RPM, speed, temps,
- *   odometer, doors, and cluster telltales (including Líq. Limpiaparabrisas).
+ * Settings, OTA GitHub Releases Updater, Live CAN/Media Diagnostics & CAN Simulator Screen.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -69,10 +71,19 @@ fun SettingsScreen(
     settings: LauncherSettings,
     telemetry: CarTelemetryState,
     artworkCacheSummary: ArtworkCacheSummary,
+    updateStatus: UpdateStatus,
+    canDebugSummary: String,
+    mediaDebugSummary: String,
+    bridgeDebugSummary: String,
     notificationAccessGranted: Boolean,
     audioPermissionGranted: Boolean,
     onSaveServerUrl: (String) -> Unit,
     onSaveBaseOdometer: (Double) -> Unit,
+    onSaveGitHubRepo: (owner: String, repo: String) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstall: (ReleaseInfo) -> Unit,
+    onLaunchReadyInstaller: (File) -> Unit,
+    onToggleInvertTurnSignals: (Boolean) -> Unit,
     onToggleSimulator: (Boolean) -> Unit,
     onUpdateSimulator: ((CarTelemetryState) -> CarTelemetryState) -> Unit,
     onOpenFactoryCanSettings: () -> Unit,
@@ -84,14 +95,14 @@ fun SettingsScreen(
 ) {
     var urlInput by remember { mutableStateOf(settings.serverBaseUrl) }
     var odoInput by remember { mutableStateOf(settings.baseOdometerKm.toInt().toString()) }
+    var ownerInput by remember { mutableStateOf(settings.githubOwner) }
+    var repoInput by remember { mutableStateOf(settings.githubRepo) }
     var savedNotice by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(settings.serverBaseUrl) {
-        urlInput = settings.serverBaseUrl
-    }
-    LaunchedEffect(settings.baseOdometerKm) {
-        odoInput = settings.baseOdometerKm.toInt().toString()
-    }
+    LaunchedEffect(settings.serverBaseUrl) { urlInput = settings.serverBaseUrl }
+    LaunchedEffect(settings.baseOdometerKm) { odoInput = settings.baseOdometerKm.toInt().toString() }
+    LaunchedEffect(settings.githubOwner) { ownerInput = settings.githubOwner }
+    LaunchedEffect(settings.githubRepo) { repoInput = settings.githubRepo }
 
     Row(
         modifier = modifier
@@ -99,10 +110,10 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Left Column (48%): Server, Odometer Fallback, Shortcuts & Wi-Fi Artwork Cache
+        // Left Column (50%): System, OTA GitHub Releases Updater, Shortcuts, Wi-Fi Cache & Diagnostics
         MibPanel(
             modifier = Modifier
-                .weight(0.48f)
+                .weight(0.50f)
                 .fillMaxHeight()
         ) {
             Column(
@@ -119,6 +130,147 @@ fun SettingsScreen(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp
                 )
+
+                // OTA GitHub Releases Updater Box
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(VwColors.DeepBlack.copy(alpha = 0.82f))
+                        .border(
+                            width = 1.dp,
+                            color = if (updateStatus is UpdateStatus.UpdateAvailable) VwColors.GtiRed else VwColors.MetallicBorder,
+                            shape = RoundedCornerShape(4.dp)
+                        )
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.SystemUpdate,
+                                contentDescription = null,
+                                tint = VwColors.GtiRed,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "ACTUALIZACIONES (GITHUB RELEASES)",
+                                color = VwColors.PureWhite,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.0.sp
+                            )
+                        }
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+                            color = VwColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = ownerInput,
+                            onValueChange = { ownerInput = it },
+                            label = { Text("OWNER", fontSize = 10.sp) },
+                            singleLine = true,
+                            colors = textFieldColors(),
+                            shape = RoundedCornerShape(4.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = repoInput,
+                            onValueChange = { repoInput = it },
+                            label = { Text("REPO", fontSize = 10.sp) },
+                            singleLine = true,
+                            colors = textFieldColors(),
+                            shape = RoundedCornerShape(4.dp),
+                            modifier = Modifier.weight(1.2f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ActionPillButton(
+                            label = "BUSCAR ACTUALIZACIONES",
+                            highlighted = true,
+                            onClick = {
+                                onSaveGitHubRepo(ownerInput, repoInput)
+                                onCheckUpdates()
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        when (updateStatus) {
+                            is UpdateStatus.UpdateAvailable -> {
+                                ActionPillButton(
+                                    label = "DESCARGAR ${updateStatus.release.tagName}",
+                                    highlighted = false,
+                                    onClick = { onDownloadAndInstall(updateStatus.release) }
+                                )
+                            }
+
+                            is UpdateStatus.ReadyToInstall -> {
+                                ActionPillButton(
+                                    label = "INSTALAR AHORA",
+                                    highlighted = false,
+                                    onClick = { onLaunchReadyInstaller(updateStatus.apkFile) }
+                                )
+                            }
+
+                            else -> Unit
+                        }
+                    }
+
+                    when (updateStatus) {
+                        is UpdateStatus.Checking -> {
+                            Text("Consultando GitHub Releases...", color = VwColors.TextSecondary, fontSize = 12.sp)
+                        }
+                        is UpdateStatus.UpToDate -> {
+                            Text("Al día: ${updateStatus.currentVersion}", color = VwColors.OkGreen, fontSize = 12.sp)
+                        }
+                        is UpdateStatus.UpdateAvailable -> {
+                            Text(
+                                "Nueva versión disponible: ${updateStatus.release.tagName} (code ${updateStatus.release.remoteVersionCode})",
+                                color = VwColors.WarningAmber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        is UpdateStatus.Downloading -> {
+                            val pct = (updateStatus.progress * 100).toInt()
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Descargando vw-mib3-launcher.apk ($pct%)...", color = VwColors.PureWhite, fontSize = 12.sp)
+                                LinearProgressIndicator(
+                                    progress = { updateStatus.progress },
+                                    color = VwColors.GtiRed,
+                                    trackColor = VwColors.MetallicBorder,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                        is UpdateStatus.ReadyToInstall -> {
+                            Text("APK descargado. Toca INSTALAR AHORA si no se abrió automáticamente.", color = VwColors.OkGreen, fontSize = 12.sp)
+                        }
+                        is UpdateStatus.Error -> {
+                            Text(updateStatus.message, color = VwColors.AlertRedBright, fontSize = 12.sp)
+                        }
+                        UpdateStatus.Idle -> Unit
+                    }
+                }
 
                 // Server URL
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -189,6 +341,42 @@ fun SettingsScreen(
                     }
                 }
 
+                // Turn signal polarity invert toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(VwColors.DeepBlack.copy(alpha = 0.72f))
+                        .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Invertir direccionales (Izq ↔ Der)",
+                            color = VwColors.PureWhite,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Útil si el decodificador CAN envía los giros invertidos",
+                            color = VwColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = settings.invertTurnSignals,
+                        onCheckedChange = onToggleInvertTurnSignals,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = VwColors.PureWhite,
+                            checkedTrackColor = VwColors.GtiRed,
+                            uncheckedThumbColor = VwColors.TextSecondary,
+                            uncheckedTrackColor = VwColors.GraphiteActive
+                        )
+                    )
+                }
+
                 if (!savedNotice.isNullOrBlank()) {
                     Text(
                         text = savedNotice!!,
@@ -199,14 +387,6 @@ fun SettingsScreen(
                 }
 
                 // OEM & System Shortcuts
-                Text(
-                    text = "ACCESOS DIRECTOS Y PERMISOS",
-                    color = VwColors.TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.0.sp
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -272,7 +452,7 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "CACHÉ CARÁTULAS ANIMADAS (SOLO WI-FI)",
+                                text = "CARÁTULAS ANIMADAS APPLE MUSIC (SOLO WI-FI)",
                                 color = VwColors.PureWhite,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -281,7 +461,7 @@ fun SettingsScreen(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "En caché: ${artworkCacheSummary.cachedCount}  •  Pendientes: ${artworkCacheSummary.pendingCount}  •  No disp.: ${artworkCacheSummary.unavailableCount}",
+                            text = "Caché: ${artworkCacheSummary.cachedCount}  •  Pendientes: ${artworkCacheSummary.pendingCount}  •  No disp.: ${artworkCacheSummary.unavailableCount}",
                             color = VwColors.TextSecondary,
                             fontSize = 12.sp
                         )
@@ -293,13 +473,35 @@ fun SettingsScreen(
                         onClick = onTriggerWifiArtworkSync
                     )
                 }
+
+                // Live CAN & Media/ZLink Diagnostic Box
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(VwColors.DeepBlack.copy(alpha = 0.88f))
+                        .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "DIAGNÓSTICO EN VIVO (CAN / ZLINK / MEDIA)",
+                        color = VwColors.GtiRed,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.0.sp
+                    )
+                    Text(text = canDebugSummary, color = VwColors.TextSecondary, fontSize = 11.sp)
+                    Text(text = mediaDebugSummary, color = VwColors.TextSecondary, fontSize = 11.sp)
+                    Text(text = bridgeDebugSummary, color = VwColors.TextMuted, fontSize = 11.sp)
+                }
             }
         }
 
-        // Right Column (52%): Interactive CAN Bus Simulator Mode (OFF by default)
+        // Right Column (50%): Interactive CAN Bus Simulator Mode (OFF by default)
         MibPanel(
             modifier = Modifier
-                .weight(0.52f)
+                .weight(0.50f)
                 .fillMaxHeight(),
             borderColor = if (settings.isSimulatorEnabled) VwColors.GtiRed else VwColors.MetallicBorder
         ) {
@@ -342,7 +544,6 @@ fun SettingsScreen(
                     )
                 }
 
-                // Sliders
                 SimSlider(
                     label = "Velocidad",
                     valueText = "${telemetry.speedKmh} km/h",
@@ -414,7 +615,6 @@ fun SettingsScreen(
                     }
                 )
 
-                // Doors Switches
                 Text(
                     text = "APERTURA DE PUERTAS Y CAJUELA",
                     color = VwColors.TextSecondary,
@@ -444,7 +644,6 @@ fun SettingsScreen(
                     }
                 }
 
-                // Telltales Switches
                 Text(
                     text = "TESTIGOS DEL CLÚSTER",
                     color = VwColors.TextSecondary,
@@ -490,6 +689,8 @@ private fun textFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedBorderColor = VwColors.MetallicBorder,
     focusedTextColor = VwColors.PureWhite,
     unfocusedTextColor = VwColors.PureWhite,
+    focusedLabelColor = VwColors.GtiRed,
+    unfocusedLabelColor = VwColors.TextMuted,
     cursorColor = VwColors.GtiRed
 )
 
@@ -497,11 +698,12 @@ private fun textFieldColors() = OutlinedTextFieldDefaults.colors(
 private fun ActionPillButton(
     label: String,
     highlighted: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(4.dp)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .clip(shape)
             .background(if (highlighted) VwColors.GtiRed else VwColors.GraphiteActive)
             .border(1.dp, if (highlighted) VwColors.GtiRed else VwColors.MetallicBorder, shape)
@@ -512,9 +714,9 @@ private fun ActionPillButton(
         Text(
             text = label,
             color = VwColors.PureWhite,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.0.sp
+            letterSpacing = 0.9.sp
         )
     }
 }

@@ -10,12 +10,15 @@ import com.vw.mib3.launcher.data.db.MaintenanceSyncStatus
 import com.vw.mib3.launcher.data.db.TrackCacheStatus
 import com.vw.mib3.launcher.data.media.AudioReactiveState
 import com.vw.mib3.launcher.data.media.NowPlayingState
+import com.vw.mib3.launcher.data.media.ProjectionMediaBridge
 import com.vw.mib3.launcher.data.navigation.NavigationRepository
 import com.vw.mib3.launcher.data.navigation.NavigationState
 import com.vw.mib3.launcher.data.network.MaintenanceApiFactory
 import com.vw.mib3.launcher.data.network.MaintenancePayload
 import com.vw.mib3.launcher.data.prefs.LauncherSettings
 import com.vw.mib3.launcher.data.system.SystemStatusState
+import com.vw.mib3.launcher.data.update.ReleaseInfo
+import com.vw.mib3.launcher.data.update.UpdateStatus
 import com.vw.mib3.launcher.data.worker.MotionArtworkWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,18 +49,27 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private val canRepository = app.canRepository
     private val mediaRepository = app.mediaRepository
     private val visualizerManager = app.visualizerManager
+    private val spatialDspManager = app.spatialDspManager
     private val systemStatusRepository = app.systemStatusRepository
+    private val releaseUpdater = app.releaseUpdater
     private val maintenanceDao = app.database.maintenanceRecordDao()
     private val trackCacheDao = app.database.trackCacheDao()
 
     private val _activeTab = MutableStateFlow(DockTab.INICIO)
     val activeTab: StateFlow<DockTab> = _activeTab.asStateFlow()
 
+    private val _isNowPlayingExpanded = MutableStateFlow(false)
+    val isNowPlayingExpanded: StateFlow<Boolean> = _isNowPlayingExpanded.asStateFlow()
+
     val telemetry: StateFlow<CarTelemetryState> = canRepository.telemetry
+    val canDebugSummary: StateFlow<String> = canRepository.canDebugSummary
     val nowPlaying: StateFlow<NowPlayingState> = mediaRepository.nowPlaying
+    val mediaDebugSummary: StateFlow<String> = mediaRepository.mediaDebugSummary
+    val bridgeDebugSummary: StateFlow<String> = ProjectionMediaBridge.bridgeDebug
     val audioState: StateFlow<AudioReactiveState> = visualizerManager.audioState
     val navigationState: StateFlow<NavigationState> = NavigationRepository.navigationState
     val systemStatus: StateFlow<SystemStatusState> = systemStatusRepository.status
+    val updateStatus: StateFlow<UpdateStatus> = releaseUpdater.status
 
     val settings: StateFlow<LauncherSettings> = preferences.settingsFlow
         .stateIn(
@@ -90,8 +102,25 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private val _serviceFeedback = MutableStateFlow<String?>(null)
     val serviceFeedback: StateFlow<String?> = _serviceFeedback.asStateFlow()
 
+    init {
+        viewModelScope.launch {
+            preferences.settingsFlow.collect { s ->
+                spatialDspManager.setEnabled(s.spatialDspEnabled)
+            }
+        }
+    }
+
     fun selectTab(tab: DockTab) {
+        _isNowPlayingExpanded.value = false
         _activeTab.value = tab
+    }
+
+    fun toggleNowPlayingExpanded() {
+        _isNowPlayingExpanded.value = !_isNowPlayingExpanded.value
+    }
+
+    fun collapseNowPlaying() {
+        _isNowPlayingExpanded.value = false
     }
 
     // Trip Odometer Reset (Cluster screen button)
@@ -103,6 +132,14 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     fun onPlayPause() = mediaRepository.togglePlayPause()
     fun onNextTrack() = mediaRepository.skipToNext()
     fun onPreviousTrack() = mediaRepository.skipToPrevious()
+    fun onSeekTo(positionMs: Long) = mediaRepository.seekTo(positionMs)
+
+    fun toggleSpatialDsp() {
+        val next = !settings.value.spatialDspEnabled
+        viewModelScope.launch {
+            preferences.setSpatialDspEnabled(next)
+        }
+    }
 
     // Maintenance Logging (Room + HTTP POST to configurable LAN server)
     fun logMaintenance(serviceType: String, notes: String = "") {
@@ -195,25 +232,48 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     // Settings & Preferences
     fun updateServerBaseUrl(url: String) {
-        viewModelScope.launch {
-            preferences.setServerBaseUrl(url)
-        }
+        viewModelScope.launch { preferences.setServerBaseUrl(url) }
     }
 
     fun updateBaseOdometerKm(km: Double) {
-        viewModelScope.launch {
-            preferences.setBaseOdometerKm(km)
-        }
+        viewModelScope.launch { preferences.setBaseOdometerKm(km) }
     }
 
     fun setSimulatorEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            preferences.setSimulatorEnabled(enabled)
-        }
+        viewModelScope.launch { preferences.setSimulatorEnabled(enabled) }
+    }
+
+    fun setInvertTurnSignals(invert: Boolean) {
+        viewModelScope.launch { preferences.setInvertTurnSignals(invert) }
     }
 
     fun updateSimulatorTelemetry(transform: (CarTelemetryState) -> CarTelemetryState) {
         canRepository.updateSimulatorState(transform)
+    }
+
+    fun updateGitHubRepo(owner: String, repo: String) {
+        viewModelScope.launch { preferences.setGitHubRepo(owner, repo) }
+    }
+
+    // GitHub Releases Self-Updater
+    fun checkForUpdates() {
+        val s = settings.value
+        viewModelScope.launch {
+            releaseUpdater.checkForUpdates(s.githubOwner, s.githubRepo)
+        }
+    }
+
+    fun downloadAndInstallRelease(release: ReleaseInfo) {
+        viewModelScope.launch {
+            val file = releaseUpdater.downloadAndInstall(release)
+            if (file != null) {
+                releaseUpdater.launchInstaller(file)
+            }
+        }
+    }
+
+    fun launchReadyInstaller(apkFile: java.io.File) {
+        releaseUpdater.launchInstaller(apkFile)
     }
 
     fun triggerWifiArtworkSync(retryUnavailable: Boolean = false) {
@@ -221,7 +281,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             if (retryUnavailable) {
                 trackCacheDao.resetUnavailableToPending()
             }
-            MotionArtworkWorker.enqueueWifiOnlySync(app)
+            MotionArtworkWorker.enqueueWifiOnlySync(app, replaceExisting = true)
         }
     }
 
@@ -239,6 +299,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         super.onCleared()
         visualizerManager.release()
+        spatialDspManager.release()
         mediaRepository.stop()
         canRepository.unbind()
     }

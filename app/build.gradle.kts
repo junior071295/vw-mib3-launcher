@@ -1,9 +1,42 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
 }
+
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String? {
+    return System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+}
+
+val ksPath = signingProp("storeFile", "KEYSTORE_PATH")
+val ksPassword = signingProp("storePassword", "KEYSTORE_PASSWORD")
+val ksAlias = signingProp("keyAlias", "KEY_ALIAS")
+val ksKeyPassword = signingProp("keyPassword", "KEY_PASSWORD")
+val hasPersistentSigning = !ksPath.isNullOrBlank() &&
+    File(ksPath).exists() &&
+    !ksPassword.isNullOrBlank() &&
+    !ksAlias.isNullOrBlank() &&
+    !ksKeyPassword.isNullOrBlank()
+
+val resolvedVersionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull())
+    ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
+    ?: 1
+
+val resolvedVersionName = (project.findProperty("versionName")?.toString()?.takeIf { it.isNotBlank() })
+    ?: System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+    ?: "1.0.$resolvedVersionCode"
 
 android {
     namespace = "com.vw.mib3.launcher"
@@ -13,17 +46,36 @@ android {
         applicationId = "com.vw.mib3.launcher"
         minSdk = 26
         targetSdk = 30
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    signingConfigs {
+        if (hasPersistentSigning) {
+            create("persistent") {
+                storeFile = File(ksPath!!)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -86,9 +138,10 @@ dependencies {
     // WorkManager (Wi-Fi Only Motion Artwork Caching)
     implementation("androidx.work:work-runtime-ktx:2.9.1")
 
-    // Media3 / ExoPlayer (Silent looping animated album covers)
+    // Media3 / ExoPlayer (Silent looping animated album covers + HLS fallback)
     val media3Version = "1.4.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
 
     // Networking (Retrofit + OkHttp + Gson)

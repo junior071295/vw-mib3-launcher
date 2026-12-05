@@ -223,16 +223,17 @@ fun VehicleCard(
                             )
                         }
 
-                        // Center: Live Speed label + Digital Odometer
+                        // Center: Live Digital Odometer (no duplicate speed readout)
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.weight(1.1f)
                         ) {
                             Text(
-                                text = "Velocidad: ${telemetry.speedKmh} km/h",
-                                color = VwColors.TextSecondary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Normal
+                                text = "ODÓMETRO",
+                                color = VwColors.TextMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.4.sp
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(

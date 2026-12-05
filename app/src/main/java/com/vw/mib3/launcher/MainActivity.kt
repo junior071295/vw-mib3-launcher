@@ -25,6 +25,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vw.mib3.launcher.data.media.MediaNotificationListener
+import com.vw.mib3.launcher.data.update.UpdateStatus
 import com.vw.mib3.launcher.ui.components.AudioReactiveGlow
 import com.vw.mib3.launcher.ui.components.BottomDock
 import com.vw.mib3.launcher.ui.components.DotGridBackground
@@ -65,12 +66,14 @@ class MainActivity : ComponentActivity() {
         configureImmersiveAutomotiveWindow()
         refreshPermissionStates()
 
-        // Home Launcher back behavior: return to Inicio tab instead of exiting launcher
+        // Home Launcher back behavior: collapse Expanded Now Playing first, else return to Inicio
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (viewModel.activeTab.value != DockTab.INICIO) {
+                    if (viewModel.isNowPlayingExpanded.value) {
+                        viewModel.collapseNowPlaying()
+                    } else if (viewModel.activeTab.value != DockTab.INICIO) {
                         viewModel.selectTab(DockTab.INICIO)
                     }
                 }
@@ -83,7 +86,7 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     notificationAccessGranted = notificationAccessGranted.value,
                     audioPermissionGranted = audioPermissionGranted.value,
-                    onLaunchZLink = { launchExternalPackage(ZLINK_PACKAGE, "ZLink (CarPlay / Android Auto)") },
+                    onLaunchZLink = ::launchZLinkApp,
                     onLaunchGoogleMaps = { launchExternalPackage(GOOGLE_MAPS_PACKAGE, "Google Maps") },
                     onLaunchWaze = { launchExternalPackage(WAZE_PACKAGE, "Waze") },
                     onOpenFactoryCanSettings = ::openFactoryTopwayCanSettings,
@@ -122,6 +125,26 @@ class MainActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun launchZLinkApp() {
+        val candidates = listOf(ZLINK_PACKAGE, ZLINK5_PACKAGE)
+        for (pkg in candidates) {
+            val intent = packageManager.getLaunchIntentForPackage(pkg)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    startActivity(intent)
+                    return
+                } catch (_: Exception) {
+                }
+            }
+        }
+        Toast.makeText(
+            this,
+            "ZLink (CarPlay / Android Auto) no está instalado en este dispositivo",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun launchExternalPackage(packageName: String, displayName: String) {
@@ -201,6 +224,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val ZLINK_PACKAGE = "com.zjinnova.zlink"
+        private const val ZLINK5_PACKAGE = "com.zjinnova.zlink5"
         private const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
         private const val WAZE_PACKAGE = "com.waze"
     }
@@ -220,7 +244,11 @@ private fun VwMib3LauncherRoot(
     onRequestAudioPermission: () -> Unit
 ) {
     val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
+    val isNowPlayingExpanded by viewModel.isNowPlayingExpanded.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
+    val canDebugSummary by viewModel.canDebugSummary.collectAsStateWithLifecycle()
+    val mediaDebugSummary by viewModel.mediaDebugSummary.collectAsStateWithLifecycle()
+    val bridgeDebugSummary by viewModel.bridgeDebugSummary.collectAsStateWithLifecycle()
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
     val audioState by viewModel.audioState.collectAsStateWithLifecycle()
     val navigation by viewModel.navigationState.collectAsStateWithLifecycle()
@@ -229,6 +257,7 @@ private fun VwMib3LauncherRoot(
     val records by viewModel.maintenanceRecords.collectAsStateWithLifecycle()
     val serviceFeedback by viewModel.serviceFeedback.collectAsStateWithLifecycle()
     val artworkCacheSummary by viewModel.artworkCacheSummary.collectAsStateWithLifecycle()
+    val updateStatus by viewModel.updateStatus.collectAsStateWithLifecycle()
 
     Box(modifier = Modifier.fillMaxSize()) {
         // Layer 1: Deep black (#080808) + subtle dark dot-grid (#1A1A1A)
@@ -245,7 +274,9 @@ private fun VwMib3LauncherRoot(
         Column(modifier = Modifier.fillMaxSize()) {
             TopStatusBar(
                 telemetry = telemetry,
-                systemStatus = systemStatus
+                systemStatus = systemStatus,
+                hasUpdateAvailable = updateStatus is UpdateStatus.UpdateAvailable,
+                onUpdateBadgeClick = { viewModel.selectTab(DockTab.AJUSTES) }
             )
 
             Box(modifier = Modifier.weight(1f)) {
@@ -254,10 +285,15 @@ private fun VwMib3LauncherRoot(
                         telemetry = telemetry,
                         navigation = navigation,
                         nowPlaying = nowPlaying,
+                        isNowPlayingExpanded = isNowPlayingExpanded,
+                        spatialDspEnabled = settings.spatialDspEnabled,
                         notificationAccessGranted = notificationAccessGranted,
+                        onToggleNowPlayingExpanded = viewModel::toggleNowPlayingExpanded,
+                        onToggleSpatialDsp = viewModel::toggleSpatialDsp,
                         onPreviousTrack = viewModel::onPreviousTrack,
                         onPlayPause = viewModel::onPlayPause,
                         onNextTrack = viewModel::onNextTrack,
+                        onSeekTo = viewModel::onSeekTo,
                         onOpenZLink = onLaunchZLink,
                         onOpenGoogleMaps = onLaunchGoogleMaps,
                         onOpenWaze = onLaunchWaze,
@@ -283,10 +319,19 @@ private fun VwMib3LauncherRoot(
                         settings = settings,
                         telemetry = telemetry,
                         artworkCacheSummary = artworkCacheSummary,
+                        updateStatus = updateStatus,
+                        canDebugSummary = canDebugSummary,
+                        mediaDebugSummary = mediaDebugSummary,
+                        bridgeDebugSummary = bridgeDebugSummary,
                         notificationAccessGranted = notificationAccessGranted,
                         audioPermissionGranted = audioPermissionGranted,
                         onSaveServerUrl = viewModel::updateServerBaseUrl,
                         onSaveBaseOdometer = viewModel::updateBaseOdometerKm,
+                        onSaveGitHubRepo = viewModel::updateGitHubRepo,
+                        onCheckUpdates = viewModel::checkForUpdates,
+                        onDownloadAndInstall = viewModel::downloadAndInstallRelease,
+                        onLaunchReadyInstaller = viewModel::launchReadyInstaller,
+                        onToggleInvertTurnSignals = viewModel::setInvertTurnSignals,
                         onToggleSimulator = viewModel::setSimulatorEnabled,
                         onUpdateSimulator = viewModel::updateSimulatorTelemetry,
                         onOpenFactoryCanSettings = onOpenFactoryCanSettings,

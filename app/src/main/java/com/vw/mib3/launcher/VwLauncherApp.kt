@@ -5,8 +5,10 @@ import com.vw.mib3.launcher.data.can.TopwayCanRepository
 import com.vw.mib3.launcher.data.db.AppDatabase
 import com.vw.mib3.launcher.data.media.AudioVisualizerManager
 import com.vw.mib3.launcher.data.media.MediaSessionRepository
+import com.vw.mib3.launcher.data.media.SpatialDspManager
 import com.vw.mib3.launcher.data.prefs.LauncherPreferences
 import com.vw.mib3.launcher.data.system.SystemStatusRepository
+import com.vw.mib3.launcher.data.update.GitHubReleaseUpdater
 
 class VwLauncherApp : Application() {
 
@@ -20,7 +22,11 @@ class VwLauncherApp : Application() {
         private set
     lateinit var visualizerManager: AudioVisualizerManager
         private set
+    lateinit var spatialDspManager: SpatialDspManager
+        private set
     lateinit var systemStatusRepository: SystemStatusRepository
+        private set
+    lateinit var releaseUpdater: GitHubReleaseUpdater
         private set
 
     override fun onCreate() {
@@ -30,6 +36,8 @@ class VwLauncherApp : Application() {
         canRepository = TopwayCanRepository(this, preferences)
         mediaRepository = MediaSessionRepository(this, database.trackCacheDao())
         visualizerManager = AudioVisualizerManager(this)
+        spatialDspManager = SpatialDspManager()
         systemStatusRepository = SystemStatusRepository(this)
+        releaseUpdater = GitHubReleaseUpdater(this)
     }
 }

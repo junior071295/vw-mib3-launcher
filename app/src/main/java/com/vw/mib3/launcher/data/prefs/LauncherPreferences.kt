@@ -18,11 +18,17 @@ data class LauncherSettings(
     val baseOdometerKm: Double = DEFAULT_BASE_ODOMETER_KM,
     val accumulatedOdometerKm: Double = DEFAULT_BASE_ODOMETER_KM,
     val tripOdometerKm: Double = 0.0,
-    val isSimulatorEnabled: Boolean = false
+    val isSimulatorEnabled: Boolean = false,
+    val invertTurnSignals: Boolean = false,
+    val spatialDspEnabled: Boolean = false,
+    val githubOwner: String = DEFAULT_GITHUB_OWNER,
+    val githubRepo: String = DEFAULT_GITHUB_REPO
 ) {
     companion object {
         const val DEFAULT_SERVER_URL = "http://192.168.1.100:8080/"
         const val DEFAULT_BASE_ODOMETER_KM = 0.0
+        const val DEFAULT_GITHUB_OWNER = "junior071295"
+        const val DEFAULT_GITHUB_REPO = "vw-mib3-launcher"
     }
 }
 
@@ -34,6 +40,10 @@ class LauncherPreferences(private val context: Context) {
         val ACCUMULATED_ODOMETER = doublePreferencesKey("accumulated_odometer_km")
         val TRIP_ODOMETER = doublePreferencesKey("trip_odometer_km")
         val SIMULATOR_ENABLED = booleanPreferencesKey("simulator_enabled")
+        val INVERT_TURN_SIGNALS = booleanPreferencesKey("invert_turn_signals")
+        val SPATIAL_DSP_ENABLED = booleanPreferencesKey("spatial_dsp_enabled")
+        val GITHUB_OWNER = stringPreferencesKey("github_owner")
+        val GITHUB_REPO = stringPreferencesKey("github_repo")
     }
 
     val settingsFlow: Flow<LauncherSettings> = context.dataStore.data.map { prefs ->
@@ -43,7 +53,13 @@ class LauncherPreferences(private val context: Context) {
             baseOdometerKm = baseOdo,
             accumulatedOdometerKm = prefs[Keys.ACCUMULATED_ODOMETER] ?: baseOdo,
             tripOdometerKm = prefs[Keys.TRIP_ODOMETER] ?: 0.0,
-            isSimulatorEnabled = prefs[Keys.SIMULATOR_ENABLED] ?: false
+            isSimulatorEnabled = prefs[Keys.SIMULATOR_ENABLED] ?: false,
+            invertTurnSignals = prefs[Keys.INVERT_TURN_SIGNALS] ?: false,
+            spatialDspEnabled = prefs[Keys.SPATIAL_DSP_ENABLED] ?: false,
+            githubOwner = prefs[Keys.GITHUB_OWNER]?.ifBlank { LauncherSettings.DEFAULT_GITHUB_OWNER }
+                ?: LauncherSettings.DEFAULT_GITHUB_OWNER,
+            githubRepo = prefs[Keys.GITHUB_REPO]?.ifBlank { LauncherSettings.DEFAULT_GITHUB_REPO }
+                ?: LauncherSettings.DEFAULT_GITHUB_REPO
         )
     }
 
@@ -86,5 +102,20 @@ class LauncherPreferences(private val context: Context) {
 
     suspend fun setSimulatorEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SIMULATOR_ENABLED] = enabled }
+    }
+
+    suspend fun setInvertTurnSignals(invert: Boolean) {
+        context.dataStore.edit { it[Keys.INVERT_TURN_SIGNALS] = invert }
+    }
+
+    suspend fun setSpatialDspEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SPATIAL_DSP_ENABLED] = enabled }
+    }
+
+    suspend fun setGitHubRepo(owner: String, repo: String) {
+        context.dataStore.edit {
+            it[Keys.GITHUB_OWNER] = owner.trim().ifBlank { LauncherSettings.DEFAULT_GITHUB_OWNER }
+            it[Keys.GITHUB_REPO] = repo.trim().ifBlank { LauncherSettings.DEFAULT_GITHUB_REPO }
+        }
     }
 }

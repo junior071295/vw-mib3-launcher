@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Smartphone
@@ -48,17 +49,14 @@ import com.vw.mib3.launcher.data.media.NowPlayingState
 import com.vw.mib3.launcher.ui.theme.VwColors
 
 /**
- * Bottom-Right "AHORA SUENA" Card matching the VW MIB3 reference screenshot:
- * - Crisp white "AHORA SUENA" title at top left
- * - Left: Square album artwork container (Media3/ExoPlayer looping MP4 if cached, or static Bitmap)
- * - Right: Centered track title & artist, clean large pure-white transport controls (Prev / Play-Pause / Next)
- *   without boxy frames, thin red progress bar below
- * - Footer: Connected source label (ZLink / Android Auto / CarPlay / Spotify / etc.)
+ * Bottom-Right "AHORA SUENA" Card on Home.
+ * Tapping the square artwork area expands the Now Playing view above the bottom dock.
  */
 @Composable
 fun NowPlayingCard(
     nowPlaying: NowPlayingState,
     notificationAccessGranted: Boolean,
+    onArtworkClick: () -> Unit,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -89,27 +87,40 @@ fun NowPlayingCard(
                     letterSpacing = 1.0.sp
                 )
 
-                if (nowPlaying.animatedArtworkPath != null) {
-                    Text(
-                        text = "MOTION",
-                        color = VwColors.GtiRed,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.1.sp
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (nowPlaying.animatedArtworkPath != null) {
+                        Text(
+                            text = "MOTION",
+                            color = VwColors.GtiRed,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.1.sp
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.OpenInFull,
+                        contentDescription = "Expandir Ahora Suena",
+                        tint = VwColors.TextSecondary,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable(onClick = onArtworkClick)
                     )
                 }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Body: Square Artwork (Left) + Centered Track Info, Large Pure White Controls & Red Bar (Right)
+            // Body: Clickable Square Artwork (Left) + Centered Track Info, Controls & Red Progress (Right)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Square Album Artwork Container
+                // Clickable Square Album Artwork Container (expands Now Playing above the dock)
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
@@ -120,7 +131,8 @@ fun NowPlayingCard(
                                 listOf(Color(0xFF1F2227), Color(0xFF0A0A0A))
                             )
                         )
-                        .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(6.dp)),
+                        .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(6.dp))
+                        .clickable(onClick = onArtworkClick),
                     contentAlignment = Alignment.Center
                 ) {
                     val videoPath = nowPlaying.animatedArtworkPath
@@ -138,7 +150,7 @@ fun NowPlayingCard(
                             val imageBitmap = remember(staticBitmap) { staticBitmap.asImageBitmap() }
                             Image(
                                 bitmap = imageBitmap,
-                                contentDescription = "Carátula del álbum",
+                                contentDescription = "Carátula del álbum (tocar para expandir)",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -147,7 +159,7 @@ fun NowPlayingCard(
                         else -> {
                             Icon(
                                 imageVector = Icons.Default.MusicNote,
-                                contentDescription = null,
+                                contentDescription = "Tocar para expandir",
                                 tint = VwColors.GtiRed.copy(alpha = 0.85f),
                                 modifier = Modifier.size(44.dp)
                             )
@@ -192,7 +204,7 @@ fun NowPlayingCard(
                         )
                     }
 
-                    // Large Clean Pure-White Transport Controls (matching reference screenshot)
+                    // Large Clean Pure-White Transport Controls
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -274,7 +286,7 @@ fun NowPlayingCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Footer: Source label (or permission prompt if Notification Listener isn't granted yet)
+            // Footer: Source label
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

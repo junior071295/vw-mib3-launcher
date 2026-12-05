@@ -2,17 +2,24 @@ package com.vw.mib3.launcher.data.media
 
 import android.content.ComponentName
 import android.content.Context
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import com.vw.mib3.launcher.data.db.TrackCacheDao
 import com.vw.mib3.launcher.data.db.TrackCacheEntity
 import com.vw.mib3.launcher.data.db.TrackCacheStatus
+import com.vw.mib3.launcher.data.network.MotionArtworkFetcher
+import com.vw.mib3.launcher.data.network.MotionArtworkResult
 import com.vw.mib3.launcher.data.worker.MotionArtworkWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,13 +35,14 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * Priority-aware MediaSession repository:
- * - Priority 1: Projection / mobile connection sources (`com.zjinnova.zlink`, Android Auto,
- *   CarPlay, Topway Bluetooth `com.tw.bt`) when active playback/metadata exists.
- * - Priority 2: System / local players (Spotify, Apple Music, YouTube Music, BitChord, etc.)
- *   via MediaSessionManager.getActiveSessions(...).
- *
- * Also handles Room caching and Wi-Fi-only WorkManager downloads for animated MP4 covers.
+ * Priority-aware MediaSession & Topway ZLink repository:
+ * - Priority 1: ZLink / Android Auto / CarPlay / Bluetooth (`com.zjinnova.zlink`, `gearhead`, `com.tw.bt`)
+ *   via MediaSessionManager, MediaNotificationListener, OR TopwayProjectionReceiver broadcasts.
+ * - Priority 2: System/local players (Spotify, Apple Music, YouTube Music, BitChord, etc.).
+ * - Universal transport controls: uses MediaController when bound, with AudioManager media-key fallback
+ *   so Previous / Play-Pause / Next ALWAYS work with Android Auto, CarPlay, ZLink, and Bluetooth!
+ * - Animated covers: if connected to Wi-Fi, downloads the Apple Music square MP4 IMMEDIATELY so it starts
+ *   playing right away; if offline / mobile data, queues PENDING in Room + WorkManager (UNMETERED).
  */
 class MediaSessionRepository(
     private val context: Context,
@@ -42,33 +50,35 @@ class MediaSessionRepository(
 ) {
     companion object {
         private const val TAG = "MediaSessionRepository"
-
-        private val PROJECTION_PACKAGES = listOf(
-            "com.zjinnova.zlink",
-            "com.google.android.projection.gearhead",
-            "com.tw.bt",
-            "com.tw.btmusic",
-            "com.android.bluetooth",
-            "com.syu.bt"
-        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mediaSessionManager =
         context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+    private val audioManager =
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val listenerComponent =
         ComponentName(context, MediaNotificationListener::class.java)
+    private val motionFetcher = MotionArtworkFetcher(context)
+    private val projectionReceiver = TopwayProjectionReceiver()
 
     private var activeController: MediaController? = null
     private var lastPlaybackState: PlaybackState? = null
     private var latestControllers: List<MediaController> = emptyList()
     private var latestNotificationMedia: NotificationMediaSnapshot? = null
     private var trackCacheObserverJob: Job? = null
+    private var immediateFetchJob: Job? = null
     private var isListening = false
+    private var isReceiverRegistered = false
 
     private val _nowPlaying = MutableStateFlow(NowPlayingState())
     val nowPlaying: StateFlow<NowPlayingState> = _nowPlaying.asStateFlow()
+
+    private val _mediaDebugSummary = MutableStateFlow("Media: sin sesiones activas")
+    val mediaDebugSummary: StateFlow<String> = _mediaDebugSummary.asStateFlow()
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
@@ -92,11 +102,11 @@ class MediaSessionRepository(
         }
 
     init {
-        observeProjectionNotificationBridge()
+        observeProjectionBridge()
         startProgressTicker()
     }
 
-    private fun observeProjectionNotificationBridge() {
+    private fun observeProjectionBridge() {
         scope.launch {
             ProjectionMediaBridge.notificationMedia.collect { snapshot ->
                 latestNotificationMedia = snapshot
@@ -106,6 +116,9 @@ class MediaSessionRepository(
     }
 
     fun start() {
+        registerProjectionReceiver()
+        MediaNotificationListener.requestRebindIfPermitted(context)
+
         if (isListening) return
         val manager = mediaSessionManager ?: return
         try {
@@ -118,6 +131,7 @@ class MediaSessionRepository(
             refreshActiveSessions()
         } catch (e: SecurityException) {
             Log.w(TAG, "Notification access not yet granted for MediaSessionManager")
+            _mediaDebugSummary.value = "Media: falta permiso de Acceso a Notificaciones"
         } catch (e: Exception) {
             Log.e(TAG, "Unable to attach MediaSessionManager listener", e)
         }
@@ -131,7 +145,33 @@ class MediaSessionRepository(
             }
             isListening = false
         }
+        unregisterProjectionReceiver()
         detachController()
+    }
+
+    private fun registerProjectionReceiver() {
+        if (isReceiverRegistered) return
+        try {
+            val filter = TopwayProjectionReceiver.createIntentFilter()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(projectionReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(projectionReceiver, filter)
+            }
+            isReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed registering TopwayProjectionReceiver", e)
+        }
+    }
+
+    private fun unregisterProjectionReceiver() {
+        if (!isReceiverRegistered) return
+        try {
+            context.unregisterReceiver(projectionReceiver)
+        } catch (_: Exception) {
+        }
+        isReceiverRegistered = false
     }
 
     fun refreshActiveSessions() {
@@ -140,7 +180,7 @@ class MediaSessionRepository(
             latestControllers = manager.getActiveSessions(listenerComponent)
             reEvaluateActiveSource()
         } catch (_: SecurityException) {
-            // Permission not granted yet
+            _mediaDebugSummary.value = "Media: falta permiso de Acceso a Notificaciones"
         } catch (e: Exception) {
             Log.w(TAG, "Failed refreshing active media sessions", e)
         }
@@ -154,10 +194,15 @@ class MediaSessionRepository(
             else controller.transportControls.play()
             return
         }
-        try {
-            latestNotificationMedia?.playPauseIntent?.send()
-        } catch (_: Exception) {
+        val pi = latestNotificationMedia?.playPauseIntent
+        if (pi != null) {
+            try {
+                pi.send()
+                return
+            } catch (_: Exception) {
+            }
         }
+        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
     }
 
     fun skipToNext() {
@@ -166,10 +211,15 @@ class MediaSessionRepository(
             controller.transportControls.skipToNext()
             return
         }
-        try {
-            latestNotificationMedia?.nextIntent?.send()
-        } catch (_: Exception) {
+        val pi = latestNotificationMedia?.nextIntent
+        if (pi != null) {
+            try {
+                pi.send()
+                return
+            } catch (_: Exception) {
+            }
         }
+        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
     }
 
     fun skipToPrevious() {
@@ -178,15 +228,38 @@ class MediaSessionRepository(
             controller.transportControls.skipToPrevious()
             return
         }
+        val pi = latestNotificationMedia?.prevIntent
+        if (pi != null) {
+            try {
+                pi.send()
+                return
+            } catch (_: Exception) {
+            }
+        }
+        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        activeController?.transportControls?.seekTo(clamped)
+        _nowPlaying.update { it.copy(positionMs = clamped) }
+    }
+
+    private fun dispatchUniversalMediaKey(keyCode: Int) {
+        val am = audioManager ?: return
+        val now = SystemClock.uptimeMillis()
         try {
-            latestNotificationMedia?.prevIntent?.send()
-        } catch (_: Exception) {
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed dispatching media key $keyCode", e)
         }
     }
 
     private fun isProjectionPackage(pkg: String?): Boolean {
         if (pkg.isNullOrBlank()) return false
-        return PROJECTION_PACKAGES.any { pkg.startsWith(it, ignoreCase = true) }
+        return MediaNotificationListener.isProjectionPackage(pkg) ||
+            pkg.contains("bluetooth", ignoreCase = true)
     }
 
     private fun hasActiveMetadata(controller: MediaController): Boolean {
@@ -200,17 +273,13 @@ class MediaSessionRepository(
         return controller.playbackState?.state == PlaybackState.STATE_PLAYING
     }
 
-    /**
-     * Enforces source priority:
-     * 1. Playing projection/ZLink/BT MediaController
-     * 2. Active projection/ZLink media notification (if playing or has metadata and no local playing)
-     * 3. Playing local/system app MediaController (Spotify, Apple Music, YT Music, BitChord, etc.)
-     * 4. Paused projection/ZLink MediaController with metadata
-     * 5. Paused local/system app MediaController with metadata
-     */
     private fun reEvaluateActiveSource() {
         val controllers = latestControllers
         val projectionNotif = latestNotificationMedia
+
+        val sessionNames = controllers.map { it.packageName }.distinct().joinToString(", ")
+        _mediaDebugSummary.value =
+            "Sesiones(${controllers.size}): [$sessionNames] | Bridge: ${projectionNotif?.title ?: "ninguno"}"
 
         val playingProjection = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && isControllerPlaying(it) && hasActiveMetadata(it)
@@ -232,43 +301,38 @@ class MediaSessionRepository(
             !isProjectionPackage(it.packageName) && hasActiveMetadata(it)
         }
 
-        // Priority 1a: Active playing ZLink / Android Auto / CarPlay / BT MediaController
         if (playingProjection != null) {
             attachAndSyncController(playingProjection)
             return
         }
 
-        // Priority 1b: Active playing ZLink notification without standard MediaSession
         if (projectionNotif != null && projectionNotif.isPlaying) {
             detachController()
             syncFromNotificationSnapshot(projectionNotif)
             return
         }
 
-        // Priority 2a: Playing local/system app (Spotify, Apple Music, YouTube Music, BitChord...)
         if (playingLocal != null) {
             attachAndSyncController(playingLocal)
             return
         }
 
-        // Priority 1c: Paused ZLink/BT session with active track metadata
         if (pausedProjection != null) {
             attachAndSyncController(pausedProjection)
             return
         }
+
         if (projectionNotif != null) {
             detachController()
             syncFromNotificationSnapshot(projectionNotif)
             return
         }
 
-        // Priority 2b: Paused local app with metadata
         if (pausedLocal != null) {
             attachAndSyncController(pausedLocal)
             return
         }
 
-        // Nothing active anywhere -> clean empty state (no fake demo song)
         detachController()
         _nowPlaying.value = NowPlayingState()
     }
@@ -302,11 +366,11 @@ class MediaSessionRepository(
                 artist = snapshot.artist,
                 album = snapshot.album,
                 isPlaying = snapshot.isPlaying,
-                positionMs = 0L,
-                durationMs = 0L,
+                positionMs = if (trackChanged) 0L else it.positionMs,
+                durationMs = if (trackChanged) 0L else it.durationMs,
                 sourceLabel = snapshot.sourceLabel,
                 packageName = snapshot.packageName,
-                staticArtwork = snapshot.artwork,
+                staticArtwork = snapshot.artwork ?: if (trackChanged) null else it.staticArtwork,
                 animatedArtworkPath = if (trackChanged) null else it.animatedArtworkPath,
                 hasActiveSession = true
             )
@@ -363,34 +427,78 @@ class MediaSessionRepository(
         }
     }
 
+    private fun isOnWifiNow(): Boolean {
+        val cm = connectivityManager ?: return false
+        val activeNet = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNet) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    /**
+     * Checks local Room cache for animated MP4 cover:
+     * - If CACHED and file exists -> plays immediately.
+     * - If missing & currently on Wi-Fi -> downloads IMMEDIATELY in background coroutine so the user
+     *   sees the Apple Music animated cover on the current song right away!
+     * - If missing & NOT on Wi-Fi -> marks PENDING in Room and enqueues WorkManager (UNMETERED)
+     *   so it syncs automatically the moment Wi-Fi connects.
+     */
     private fun handleNewTrackForMotionCache(title: String, artist: String, album: String) {
         val trackKey = TrackCacheEntity.buildKey(artist, title)
         trackCacheObserverJob?.cancel()
+        immediateFetchJob?.cancel()
 
         scope.launch {
             val existing = trackCacheDao.getByKey(trackKey)
-            if (existing == null) {
-                trackCacheDao.insertIfAbsent(
-                    TrackCacheEntity(
-                        trackKey = trackKey,
-                        title = title,
-                        artist = artist,
-                        album = album,
-                        status = TrackCacheStatus.PENDING,
-                        localFilePath = null
+            val needsFetch = when {
+                existing == null -> {
+                    trackCacheDao.insertIfAbsent(
+                        TrackCacheEntity(
+                            trackKey = trackKey,
+                            title = title,
+                            artist = artist,
+                            album = album,
+                            status = TrackCacheStatus.PENDING,
+                            localFilePath = null
+                        )
                     )
-                )
-                MotionArtworkWorker.enqueueWifiOnlySync(context)
-            } else if (existing.status == TrackCacheStatus.CACHED) {
-                val path = existing.localFilePath
-                if (path != null && File(path).exists()) {
-                    _nowPlaying.update { it.copy(animatedArtworkPath = path) }
-                } else {
-                    trackCacheDao.updateStatus(trackKey, TrackCacheStatus.PENDING, null)
-                    MotionArtworkWorker.enqueueWifiOnlySync(context)
+                    true
                 }
-            } else if (existing.status == TrackCacheStatus.PENDING) {
-                MotionArtworkWorker.enqueueWifiOnlySync(context)
+                existing.status == TrackCacheStatus.CACHED -> {
+                    val path = existing.localFilePath
+                    if (!path.isNullOrBlank() && File(path).exists()) {
+                        _nowPlaying.update { it.copy(animatedArtworkPath = path) }
+                        false
+                    } else {
+                        trackCacheDao.updateStatus(trackKey, TrackCacheStatus.PENDING, null)
+                        true
+                    }
+                }
+                existing.status == TrackCacheStatus.PENDING -> true
+                else -> false
+            }
+
+            if (needsFetch) {
+                if (isOnWifiNow()) {
+                    // On Wi-Fi: fetch THIS track immediately + flush any other pending tracks
+                    immediateFetchJob = scope.launch {
+                        when (val outcome = motionFetcher.fetchAndCache(trackKey, title, artist, album)) {
+                            is MotionArtworkResult.Success -> {
+                                trackCacheDao.updateStatus(trackKey, TrackCacheStatus.CACHED, outcome.localFilePath)
+                            }
+                            is MotionArtworkResult.Unavailable -> {
+                                trackCacheDao.updateStatus(trackKey, TrackCacheStatus.UNAVAILABLE, null)
+                            }
+                            is MotionArtworkResult.TransientError -> {
+                                MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+                            }
+                        }
+                        // Also process any older queued tracks while Wi-Fi is connected
+                        MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
+                    }
+                } else {
+                    // No Wi-Fi (offline or cellular): strictly defer to WorkManager UNMETERED constraint
+                    MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+                }
             }
         }
 
@@ -440,6 +548,8 @@ class MediaSessionRepository(
     private fun resolveSourceName(packageName: String): String {
         return when {
             packageName.contains("zlink", ignoreCase = true) -> "Android Auto / CarPlay"
+            packageName.contains("carlink", ignoreCase = true) ||
+                packageName.contains("speedplay", ignoreCase = true) -> "Android Auto / CarPlay"
             packageName.contains("projection.gearhead", ignoreCase = true) -> "Android Auto"
             packageName.contains("spotify", ignoreCase = true) -> "Spotify"
             packageName.contains("apple.android.music", ignoreCase = true) -> "Apple Music"

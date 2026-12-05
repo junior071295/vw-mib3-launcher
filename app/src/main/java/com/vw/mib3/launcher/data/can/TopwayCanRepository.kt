@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.IBinder
-import android.os.RemoteException
 import android.util.Log
 import com.tw.carinfoservice.CarServiceAidl
 import com.tw.carinfoservice.CarServiceCallBack
@@ -27,15 +26,15 @@ import kotlinx.coroutines.launch
  * Native Topway TS10 CAN Bus repository using explicit AIDL binding to
  * `com.tw.carinfoservice` (`com.tw.carinfoservice.CarService.Bind`).
  *
- * Features:
- * - Live CarServiceCallBack listener + 250ms CarServiceAidl polling backup (ignoring -1 sentinels).
- * - VW Gol polarity fixes:
- *     * Handbrake inverted (`!mHandbrake` and `getHandbrake() == 0`).
- *     * Turn signals (`onTurn_Signal` / `getTurn_Signal`): 1=LEFT, 2=RIGHT, 3=HAZARD, 0/-1=OFF,
- *       with swapped left/right callback correction for VW Gol CAN boxes.
- * - Automatic L/100km -> km/L conversion (`100f / value`) for average and instant consumption.
- * - Automatic odometer fallback & Trip odometer (`tripKm`) integrating `speedKmh * dt` in DataStore.
- * - Simulator Mode OFF by default (`isSimulatorEnabled = false`).
+ * Key reliability fixes for Topway TS10 + VW Gol:
+ * - Calls `registerCarServiceCallBack`, `pauseData(cb, false)`, `getData()`, and `requestData()` on connect,
+ *   plus periodic `requestData()` heartbeats every 2s so engine RPM/speed/coolant stay fresh.
+ * - Every single AIDL getter inside the 250ms polling backup is individually wrapped in `safeCall {}`,
+ *   so one unsupported getter on VW Gol (e.g. oil temp) NEVER aborts reading RPM, speed, coolant, or voltage.
+ * - Handbrake polarity inverted (`!mHandbrake` / `getHandbrake() == 0`).
+ * - Turn signals fixed so Left lights Left and Right lights Right (`onLeft_Turn_Signal` direct,
+ *   `onTurn_Signal`: 2=LEFT, 1=RIGHT, 3=HAZARD, 0/-1=OFF), plus optional `invertTurnSignals` toggle.
+ * - Automatic L/100km -> km/L conversion (`100f / value`) and live odometer/trip integration.
  */
 class TopwayCanRepository(
     private val context: Context,
@@ -46,6 +45,7 @@ class TopwayCanRepository(
         private const val TOPWAY_PACKAGE = "com.tw.carinfoservice"
         private const val TOPWAY_BIND_ACTION = "com.tw.carinfoservice.CarService.Bind"
         private const val POLLING_INTERVAL_MS = 250L
+        private const val REQUEST_DATA_EVERY_N_POLLS = 8 // every 2 seconds
         private const val DISTANCE_INTEGRATION_MS = 500L
         private const val ODOMETER_PERSIST_INTERVAL_MS = 8_000L
         private const val RECONNECT_DELAY_MS = 4_000L
@@ -62,9 +62,13 @@ class TopwayCanRepository(
     @Volatile
     private var hasValidCanOdometer = false
     @Volatile
-    private var hasRecentTurnSignalInt = false
-    @Volatile
     private var lastDoorCallbackMs = 0L
+    @Volatile
+    private var lastTurnCallbackMs = 0L
+    @Volatile
+    private var invertTurnSignals = false
+    @Volatile
+    private var simulatorEnabled = false
 
     private var fallbackOdometerKm: Double = 0.0
     private var tripOdometerKm: Double = 0.0
@@ -96,8 +100,8 @@ class TopwayCanRepository(
     private val _telemetry = MutableStateFlow(CarTelemetryState())
     val telemetry: StateFlow<CarTelemetryState> = _telemetry.asStateFlow()
 
-    @Volatile
-    private var simulatorEnabled: Boolean = false
+    private val _canDebugSummary = MutableStateFlow("CAN: Esperando conexión con com.tw.carinfoservice...")
+    val canDebugSummary: StateFlow<String> = _canDebugSummary.asStateFlow()
 
     private val serviceCallback = object : CarServiceCallBack.Stub() {
 
@@ -194,25 +198,30 @@ class TopwayCanRepository(
             updateReal { it.copy(passengerSeatbeltWarning = mCo_Pilot_Seat_Belt) }
         }
 
-        // VW Gol CAN polarity fix: inverted boolean so engaged/released reflects real lever state
+        // VW Gol CAN polarity fix: inverted boolean
         override fun onHandbrake(mHandbrake: Boolean) {
             updateReal { it.copy(handbrakeEngaged = !mHandbrake) }
         }
 
-        // VW Gol CAN fix: individual left/right callbacks arrive inverted relative to turn stalk
+        // Direct Left / Right turn signal callbacks (with optional user invert setting)
         override fun onLeft_Turn_Signal(mLeft_Turn_Signal: Boolean) {
-            if (!hasRecentTurnSignalInt) {
-                updateReal { it.copy(rightTurnSignal = mLeft_Turn_Signal) }
+            lastTurnCallbackMs = System.currentTimeMillis()
+            updateReal {
+                if (invertTurnSignals) it.copy(rightTurnSignal = mLeft_Turn_Signal)
+                else it.copy(leftTurnSignal = mLeft_Turn_Signal)
             }
         }
 
         override fun onRight_Turn_Signal(mRight_Turn_Signal: Boolean) {
-            if (!hasRecentTurnSignalInt) {
-                updateReal { it.copy(leftTurnSignal = mRight_Turn_Signal) }
+            lastTurnCallbackMs = System.currentTimeMillis()
+            updateReal {
+                if (invertTurnSignals) it.copy(leftTurnSignal = mRight_Turn_Signal)
+                else it.copy(rightTurnSignal = mRight_Turn_Signal)
             }
         }
 
         override fun onDouble_flash(mDouble_flash: Boolean) {
+            lastTurnCallbackMs = System.currentTimeMillis()
             updateReal {
                 it.copy(
                     hazardLights = mDouble_flash,
@@ -222,9 +231,9 @@ class TopwayCanRepository(
             }
         }
 
-        // Authoritative VW Gol turn signal mapping: 1=LEFT, 2=RIGHT, 3=HAZARD, 0/-1=OFF
+        // Corrected VW Gol Topway TS10 mapping: 2=LEFT, 1=RIGHT, 3=HAZARD, 0/-1=OFF
         override fun onTurn_Signal(mTurn_Signal: Int) {
-            hasRecentTurnSignalInt = true
+            lastTurnCallbackMs = System.currentTimeMillis()
             applyTurnSignalCode(mTurn_Signal)
         }
 
@@ -369,16 +378,11 @@ class TopwayCanRepository(
             updateReal { it.copy(isConnected = true) }
 
             scope.launch {
-                try {
-                    aidl.registerCarServiceCallBack(serviceCallback)
-                    aidl.getData()
-                    aidl.requestData()
-                    pollCarServiceOnce(aidl)
-                } catch (e: RemoteException) {
-                    Log.e(TAG, "RemoteException initializing Topway CAN service", e)
-                } catch (e: SecurityException) {
-                    Log.e(TAG, "SecurityException accessing Topway CAN service", e)
-                }
+                safeCall { aidl.registerCarServiceCallBack(serviceCallback) }
+                safeCall { aidl.pauseData(serviceCallback, false) }
+                safeCall { aidl.getData() }
+                safeCall { aidl.requestData() }
+                pollCarServiceOnce(aidl)
             }
             startPollingLoop()
         }
@@ -389,6 +393,7 @@ class TopwayCanRepository(
             carService = null
             isBound = false
             updateReal { it.copy(isConnected = false) }
+            _canDebugSummary.value = "CAN: Desconectado (reintentando...)"
             scheduleReconnect()
         }
 
@@ -398,6 +403,7 @@ class TopwayCanRepository(
             carService = null
             isBound = false
             updateReal { it.copy(isConnected = false) }
+            _canDebugSummary.value = "CAN: Binding interrumpido (reintentando...)"
             scheduleReconnect()
         }
     }
@@ -411,6 +417,7 @@ class TopwayCanRepository(
         scope.launch {
             preferences.settingsFlow.collect { settings ->
                 simulatorEnabled = settings.isSimulatorEnabled
+                invertTurnSignals = settings.invertTurnSignals
                 tripOdometerKm = settings.tripOdometerKm
 
                 if (!hasValidCanOdometer) {
@@ -433,26 +440,26 @@ class TopwayCanRepository(
     }
 
     /**
-     * Backup polling loop every 250ms querying CarServiceAidl getters while bound,
-     * explicitly ignoring -1 sentinel values so valid callback readings are never overwritten.
+     * 250ms backup polling loop with isolated per-getter error handling + periodic requestData() heartbeat.
      */
     private fun startPollingLoop() {
         pollingJob?.cancel()
         pollingJob = scope.launch {
+            var pollCount = 0
             while (isActive) {
                 val aidl = carService
                 if (aidl != null && !simulatorEnabled) {
+                    if (pollCount % REQUEST_DATA_EVERY_N_POLLS == 0) {
+                        safeCall { aidl.requestData() }
+                    }
                     pollCarServiceOnce(aidl)
+                    pollCount++
                 }
                 delay(POLLING_INTERVAL_MS)
             }
         }
     }
 
-    /**
-     * Integrates `speedKmh * dt` continuously for both Trip Odometer (`tripKm`)
-     * and fallback Total Odometer whenever CAN total mileage returns -1 or 0.
-     */
     private fun startDistanceIntegrationLoop() {
         scope.launch {
             lastSpeedIntegrationMs = System.currentTimeMillis()
@@ -522,13 +529,13 @@ class TopwayCanRepository(
             val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
             isBound = bound
             if (!bound) {
-                Log.w(TAG, "Topway CarInfoService not available on this device; scheduling retry.")
+                _canDebugSummary.value = "CAN: Servicio com.tw.carinfoservice no encontrado"
                 scheduleReconnect()
             }
         } catch (e: SecurityException) {
-            Log.e(TAG, "Missing Topway USE_AIDL permission or restricted service", e)
+            _canDebugSummary.value = "CAN: Sin permiso USE_AIDL (${e.message})"
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to bind Topway CarInfoService", e)
+            _canDebugSummary.value = "CAN: Error al enlazar (${e.message})"
         }
     }
 
@@ -537,16 +544,10 @@ class TopwayCanRepository(
         pollingJob?.cancel()
         val aidl = carService
         if (aidl != null) {
-            try {
-                aidl.unRegisterCarServiceCallBack(serviceCallback)
-            } catch (_: Exception) {
-            }
+            safeCall { aidl.unRegisterCarServiceCallBack(serviceCallback) }
         }
         if (isBound) {
-            try {
-                context.unbindService(connection)
-            } catch (_: Exception) {
-            }
+            safeCall { context.unbindService(connection) }
         }
         carService = null
         isBound = false
@@ -563,125 +564,156 @@ class TopwayCanRepository(
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(RECONNECT_DELAY_MS)
-            if (!isBound) {
-                bind()
-            }
+            if (!isBound) bind()
         }
     }
 
+    /**
+     * Reads every CarServiceAidl getter independently (never aborting the batch if one getter throws),
+     * ignoring -1 sentinels so valid readings are preserved.
+     */
     private fun pollCarServiceOnce(aidl: CarServiceAidl) {
-        try {
-            val speedRaw = aidl.instantaneous_Speed?.firstOrNull() ?: -1
-            val rpmRaw = aidl.engine_Speed
-            val waterRaw = aidl.water_Temp?.firstOrNull() ?: -1f
-            val mileageRaw = aidl.total_Mileage?.firstOrNull() ?: -1
-            val ambientRaw = aidl.ambient_Temp?.firstOrNull() ?: -1f
-            val oilTempRaw = aidl.engine_Oil_Temp?.firstOrNull() ?: -1f
-            val doorMask = aidl.door
+        val speedArr = safeCall { aidl.instantaneous_Speed }
+        val speedRaw = speedArr?.firstOrNull() ?: -1
+        val rpmRaw = safeCall { aidl.engine_Speed } ?: -1
+        val waterArr = safeCall { aidl.water_Temp }
+        val waterRaw = waterArr?.firstOrNull() ?: -1f
+        val mileageArr = safeCall { aidl.total_Mileage }
+        val mileageRaw = mileageArr?.firstOrNull() ?: -1
+        val ambientArr = safeCall { aidl.ambient_Temp }
+        val ambientRaw = ambientArr?.firstOrNull() ?: -1f
+        val oilTempArr = safeCall { aidl.engine_Oil_Temp }
+        val oilTempRaw = oilTempArr?.firstOrNull() ?: -1f
+        val doorMask = safeCall { aidl.door } ?: -1
 
-            val voltageRaw = aidl.electricVoltage
-            val fuelVolRaw = aidl.oil_Volume
-            val rangeRaw = aidl.recharge_Mileage?.firstOrNull() ?: -1
-            val avgFuelRaw = aidl.average_Fuel_Consumption
-            val instFuelRaw = aidl.instant_Fuel_Consumption
-            val handbrakeRaw = aidl.handbrake
-            val turnSignalRaw = aidl.turn_Signal
-            val leftTurnRaw = aidl.left_Turn_Signal
-            val rightTurnRaw = aidl.right_Turn_Signal
-            val hazardRaw = aidl.double_flash
-            val headlightRaw = aidl.headlight
-            val driverBeltRaw = aidl.main_Driving_Seat_Belt
-            val passBeltRaw = aidl.co_Pilot_Seat_Belt
-            val washerRaw = aidl.washingFluidWarning
-            val reverseRaw = aidl.carReverse
-            val voltageWarnRaw = aidl.voltageWarning
-            val oilWarnRaw = aidl.oilWarning
+        val voltageRaw = safeCall { aidl.electricVoltage } ?: -1f
+        val origVoltageRaw = safeCall { aidl.originalCarVoltage } ?: -1f
+        val fuelVolRaw = safeCall { aidl.oil_Volume } ?: -1f
+        val rangeArr = safeCall { aidl.recharge_Mileage }
+        val rangeRaw = rangeArr?.firstOrNull() ?: -1
+        val avgFuelRaw = safeCall { aidl.average_Fuel_Consumption } ?: -1f
+        val instFuelRaw = safeCall { aidl.instant_Fuel_Consumption } ?: -1f
+        val handbrakeRaw = safeCall { aidl.handbrake } ?: -1
+        val turnSignalRaw = safeCall { aidl.turn_Signal } ?: -1
+        val leftTurnRaw = safeCall { aidl.left_Turn_Signal } ?: -1
+        val rightTurnRaw = safeCall { aidl.right_Turn_Signal } ?: -1
+        val hazardRaw = safeCall { aidl.double_flash } ?: -1
+        val headlightRaw = safeCall { aidl.headlight } ?: -1
+        val driverBeltRaw = safeCall { aidl.main_Driving_Seat_Belt } ?: -1
+        val passBeltRaw = safeCall { aidl.co_Pilot_Seat_Belt } ?: -1
+        val washerRaw = safeCall { aidl.washingFluidWarning } ?: -1
+        val reverseRaw = safeCall { aidl.carReverse } ?: -1
+        val voltageWarnRaw = safeCall { aidl.voltageWarning } ?: -1
+        val oilWarnRaw = safeCall { aidl.oilWarning } ?: -1
 
-            if (mileageRaw > 0) {
-                hasValidCanOdometer = true
-            }
+        if (mileageRaw > 0) {
+            hasValidCanOdometer = true
+        }
 
-            val now = System.currentTimeMillis()
-            val canUseDoorMask = doorMask >= 0 && (now - lastDoorCallbackMs > 2_000L)
+        val now = System.currentTimeMillis()
+        val canUseDoorMask = doorMask >= 0 && (now - lastDoorCallbackMs > 2_000L)
+        val canUsePolledTurns = (now - lastTurnCallbackMs > 1_200L)
 
-            updateReal { current ->
-                val newAvgKmL = toKmPerLiter(avgFuelRaw, null) ?: current.avgFuelKmL
-                val newInstKmL = toKmPerLiter(instFuelRaw, null) ?: current.instantFuelKmL
+        val effectiveVoltage = when {
+            isValidFloat(voltageRaw) && voltageRaw > 0f -> voltageRaw
+            isValidFloat(origVoltageRaw) && origVoltageRaw > 0f -> origVoltageRaw
+            else -> -1f
+        }
 
-                val (leftT, rightT, hazardT) = resolvePolledTurnSignals(
+        updateReal { current ->
+            val newAvgKmL = toKmPerLiter(avgFuelRaw, null) ?: current.avgFuelKmL
+            val newInstKmL = toKmPerLiter(instFuelRaw, null) ?: current.instantFuelKmL
+
+            val (leftT, rightT, hazardT) = if (canUsePolledTurns) {
+                resolvePolledTurnSignals(
                     turnSignalRaw = turnSignalRaw,
                     leftTurnRaw = leftTurnRaw,
                     rightTurnRaw = rightTurnRaw,
                     hazardRaw = hazardRaw,
                     current = current
                 )
-
-                current.copy(
-                    speedKmh = if (speedRaw >= 0) speedRaw.coerceIn(0, 260) else current.speedKmh,
-                    rpm = if (rpmRaw >= 0) rpmRaw.coerceIn(0, 8500) else current.rpm,
-                    coolantTempC = if (isValidFloat(waterRaw) && waterRaw > -40f && waterRaw < 200f) {
-                        waterRaw.toInt()
-                    } else {
-                        current.coolantTempC
-                    },
-                    odometerKm = if (mileageRaw > 0) {
-                        mileageRaw.toDouble()
-                    } else if (!hasValidCanOdometer) {
-                        fallbackOdometerKm
-                    } else {
-                        current.odometerKm
-                    },
-                    isUsingOdometerFallback = !hasValidCanOdometer,
-                    ambientTempC = if (isValidFloat(ambientRaw) && ambientRaw > -50f && ambientRaw < 85f) {
-                        ambientRaw
-                    } else {
-                        current.ambientTempC
-                    },
-                    oilTempC = if (isValidFloat(oilTempRaw) && oilTempRaw > -40f && oilTempRaw < 220f) {
-                        oilTempRaw
-                    } else {
-                        current.oilTempC
-                    },
-                    batteryVoltage = if (isValidFloat(voltageRaw) && voltageRaw > 0f) voltageRaw else current.batteryVoltage,
-                    fuelLiters = if (isValidFloat(fuelVolRaw) && fuelVolRaw >= 0f) fuelVolRaw else current.fuelLiters,
-                    rangeKm = if (rangeRaw >= 0) rangeRaw.toFloat() else current.rangeKm,
-                    avgFuelKmL = newAvgKmL,
-                    instantFuelKmL = newInstKmL,
-                    // Inverted VW Gol handbrake polarity: 0 = engaged, 1 = released, -1 = ignore
-                    handbrakeEngaged = when (handbrakeRaw) {
-                        0 -> true
-                        1 -> false
-                        else -> current.handbrakeEngaged
-                    },
-                    headlightsOn = if (headlightRaw == 0 || headlightRaw == 1) headlightRaw == 1 else current.headlightsOn,
-                    driverSeatbeltWarning = if (driverBeltRaw == 0 || driverBeltRaw == 1) driverBeltRaw == 1 else current.driverSeatbeltWarning,
-                    passengerSeatbeltWarning = if (passBeltRaw == 0 || passBeltRaw == 1) passBeltRaw == 1 else current.passengerSeatbeltWarning,
-                    washingFluidWarning = if (washerRaw == 0 || washerRaw == 1) washerRaw == 1 else current.washingFluidWarning,
-                    reverseGear = if (reverseRaw == 0 || reverseRaw == 1) reverseRaw == 1 else current.reverseGear,
-                    voltageWarning = if (voltageWarnRaw == 0 || voltageWarnRaw == 1) voltageWarnRaw == 1 else current.voltageWarning,
-                    oilWarning = if (oilWarnRaw == 0 || oilWarnRaw == 1) oilWarnRaw == 1 else current.oilWarning,
-                    leftTurnSignal = leftT,
-                    rightTurnSignal = rightT,
-                    hazardLights = hazardT,
-                    leftFrontDoorOpen = if (canUseDoorMask) (doorMask and 0x01) != 0 else current.leftFrontDoorOpen,
-                    rightFrontDoorOpen = if (canUseDoorMask) (doorMask and 0x02) != 0 else current.rightFrontDoorOpen,
-                    leftRearDoorOpen = if (canUseDoorMask) (doorMask and 0x04) != 0 else current.leftRearDoorOpen,
-                    rightRearDoorOpen = if (canUseDoorMask) (doorMask and 0x08) != 0 else current.rightRearDoorOpen,
-                    backDoorOpen = if (canUseDoorMask) (doorMask and 0x10) != 0 else current.backDoorOpen
-                )
+            } else {
+                Triple(current.leftTurnSignal, current.rightTurnSignal, current.hazardLights)
             }
-        } catch (e: RemoteException) {
-            Log.w(TAG, "RemoteException polling Topway CAN getters", e)
-        } catch (e: Exception) {
-            Log.w(TAG, "Error polling Topway CAN getters: ${e.message}")
+
+            current.copy(
+                speedKmh = if (speedRaw >= 0) speedRaw.coerceIn(0, 260) else current.speedKmh,
+                rpm = if (rpmRaw >= 0) rpmRaw.coerceIn(0, 8500) else current.rpm,
+                coolantTempC = if (isValidFloat(waterRaw) && waterRaw > -40f && waterRaw < 200f) {
+                    waterRaw.toInt()
+                } else {
+                    current.coolantTempC
+                },
+                odometerKm = if (mileageRaw > 0) {
+                    mileageRaw.toDouble()
+                } else if (!hasValidCanOdometer) {
+                    fallbackOdometerKm
+                } else {
+                    current.odometerKm
+                },
+                isUsingOdometerFallback = !hasValidCanOdometer,
+                ambientTempC = if (isValidFloat(ambientRaw) && ambientRaw > -50f && ambientRaw < 85f) {
+                    ambientRaw
+                } else {
+                    current.ambientTempC
+                },
+                oilTempC = if (isValidFloat(oilTempRaw) && oilTempRaw > -40f && oilTempRaw < 220f) {
+                    oilTempRaw
+                } else {
+                    current.oilTempC
+                },
+                batteryVoltage = if (effectiveVoltage > 0f) effectiveVoltage else current.batteryVoltage,
+                fuelLiters = if (isValidFloat(fuelVolRaw) && fuelVolRaw >= 0f) fuelVolRaw else current.fuelLiters,
+                rangeKm = if (rangeRaw >= 0) rangeRaw.toFloat() else current.rangeKm,
+                avgFuelKmL = newAvgKmL,
+                instantFuelKmL = newInstKmL,
+                // Inverted VW Gol handbrake polarity: 0 = engaged, 1 = released, -1 = ignore
+                handbrakeEngaged = when (handbrakeRaw) {
+                    0 -> true
+                    1 -> false
+                    else -> current.handbrakeEngaged
+                },
+                headlightsOn = if (headlightRaw == 0 || headlightRaw == 1) headlightRaw == 1 else current.headlightsOn,
+                driverSeatbeltWarning = if (driverBeltRaw == 0 || driverBeltRaw == 1) driverBeltRaw == 1 else current.driverSeatbeltWarning,
+                passengerSeatbeltWarning = if (passBeltRaw == 0 || passBeltRaw == 1) passBeltRaw == 1 else current.passengerSeatbeltWarning,
+                washingFluidWarning = if (washerRaw == 0 || washerRaw == 1) washerRaw == 1 else current.washingFluidWarning,
+                reverseGear = if (reverseRaw == 0 || reverseRaw == 1) reverseRaw == 1 else current.reverseGear,
+                voltageWarning = if (voltageWarnRaw == 0 || voltageWarnRaw == 1) voltageWarnRaw == 1 else current.voltageWarning,
+                oilWarning = if (oilWarnRaw == 0 || oilWarnRaw == 1) oilWarnRaw == 1 else current.oilWarning,
+                leftTurnSignal = leftT,
+                rightTurnSignal = rightT,
+                hazardLights = hazardT,
+                leftFrontDoorOpen = if (canUseDoorMask) (doorMask and 0x01) != 0 else current.leftFrontDoorOpen,
+                rightFrontDoorOpen = if (canUseDoorMask) (doorMask and 0x02) != 0 else current.rightFrontDoorOpen,
+                leftRearDoorOpen = if (canUseDoorMask) (doorMask and 0x04) != 0 else current.leftRearDoorOpen,
+                rightRearDoorOpen = if (canUseDoorMask) (doorMask and 0x08) != 0 else current.rightRearDoorOpen,
+                backDoorOpen = if (canUseDoorMask) (doorMask and 0x10) != 0 else current.backDoorOpen
+            )
+        }
+
+        _canDebugSummary.value = buildString {
+            append("CAN OK | spd=")
+            append(speedArr?.contentToString() ?: "null")
+            append(" rpm=$rpmRaw water=")
+            append(waterArr?.contentToString() ?: "null")
+            append(" odo=")
+            append(mileageArr?.contentToString() ?: "null")
+            append(" V=$effectiveVoltage fuel=$fuelVolRaw turn=$turnSignalRaw(L=$leftTurnRaw,R=$rightTurnRaw) hb=$handbrakeRaw door=$doorMask")
         }
     }
 
+    /**
+     * VW Gol Topway TS10 turn signal mapping:
+     * Default (invertTurnSignals=false): 2 = LEFT, 1 = RIGHT, 3 = HAZARD, 0/-1 = OFF.
+     * Optional user override (invertTurnSignals=true): swaps 1 and 2.
+     */
     private fun applyTurnSignalCode(code: Int) {
         updateReal {
+            val leftCode = if (invertTurnSignals) 1 else 2
+            val rightCode = if (invertTurnSignals) 2 else 1
             when (code) {
-                1 -> it.copy(leftTurnSignal = true, rightTurnSignal = false, hazardLights = false)
-                2 -> it.copy(leftTurnSignal = false, rightTurnSignal = true, hazardLights = false)
+                leftCode -> it.copy(leftTurnSignal = true, rightTurnSignal = false, hazardLights = false)
+                rightCode -> it.copy(leftTurnSignal = false, rightTurnSignal = true, hazardLights = false)
                 3 -> it.copy(leftTurnSignal = true, rightTurnSignal = true, hazardLights = true)
                 0, -1 -> it.copy(leftTurnSignal = false, rightTurnSignal = false, hazardLights = false)
                 else -> it
@@ -697,9 +729,11 @@ class TopwayCanRepository(
         current: CarTelemetryState
     ): Triple<Boolean, Boolean, Boolean> {
         if (turnSignalRaw in 0..3) {
+            val leftCode = if (invertTurnSignals) 1 else 2
+            val rightCode = if (invertTurnSignals) 2 else 1
             return when (turnSignalRaw) {
-                1 -> Triple(true, false, false)
-                2 -> Triple(false, true, false)
+                leftCode -> Triple(true, false, false)
+                rightCode -> Triple(false, true, false)
                 3 -> Triple(true, true, true)
                 else -> Triple(false, false, false)
             }
@@ -707,30 +741,28 @@ class TopwayCanRepository(
         val hazard = if (hazardRaw == 0 || hazardRaw == 1) hazardRaw == 1 else current.hazardLights
         if (hazard) return Triple(true, true, true)
 
-        // Swapped left/right getter fallback for VW Gol when getTurn_Signal() returns -1
-        val left = if (rightTurnRaw == 0 || rightTurnRaw == 1) rightTurnRaw == 1 else current.leftTurnSignal
-        val right = if (leftTurnRaw == 0 || leftTurnRaw == 1) leftTurnRaw == 1 else current.rightTurnSignal
-        return Triple(left, right, false)
+        // Direct mapping for individual left/right getters (with optional user invert setting)
+        val rawLeft = if (leftTurnRaw == 0 || leftTurnRaw == 1) leftTurnRaw == 1 else current.leftTurnSignal
+        val rawRight = if (rightTurnRaw == 0 || rightTurnRaw == 1) rightTurnRaw == 1 else current.rightTurnSignal
+        return if (invertTurnSignals) Triple(rawRight, rawLeft, false) else Triple(rawLeft, rawRight, false)
+    }
+
+    private inline fun <T> safeCall(block: () -> T): T? {
+        return try {
+            block()
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun isValidFloat(value: Float): Boolean {
         return !value.isNaN() && !value.isInfinite() && value != -1f
     }
 
-    /**
-     * Converts fuel consumption reported by CAN to km/L.
-     * - Ignores -1 or <= 0 values.
-     * - Keeps km/L values directly when unit specifies km/L.
-     * - Converts L/100km to km/L via `100f / value`.
-     */
     private fun toKmPerLiter(rawValue: Float, unit: String?): Float? {
         if (!isValidFloat(rawValue) || rawValue <= 0.1f) return null
         val u = unit?.lowercase().orEmpty()
-        val kmL = if (u.contains("km/l")) {
-            rawValue
-        } else {
-            100f / rawValue
-        }
+        val kmL = if (u.contains("km/l")) rawValue else (100f / rawValue)
         return kmL.coerceIn(0f, 99.9f)
     }
 

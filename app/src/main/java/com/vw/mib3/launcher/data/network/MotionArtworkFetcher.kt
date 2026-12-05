@@ -20,6 +20,7 @@ data class ItunesSearchResponse(
 
 data class ItunesTrackResult(
     @SerializedName("trackId") val trackId: Long? = null,
+    @SerializedName("collectionId") val collectionId: Long? = null,
     @SerializedName("trackName") val trackName: String? = null,
     @SerializedName("artistName") val artistName: String? = null,
     @SerializedName("collectionName") val collectionName: String? = null,
@@ -29,10 +30,10 @@ data class ItunesTrackResult(
 
 interface ItunesCatalogApi {
     @GET("search")
-    suspend fun searchTrack(
+    suspend fun searchCatalog(
         @Query("term") term: String,
         @Query("entity") entity: String = "song",
-        @Query("limit") limit: Int = 5
+        @Query("limit") limit: Int = 10
     ): ItunesSearchResponse
 }
 
@@ -43,9 +44,15 @@ sealed class MotionArtworkResult {
 }
 
 /**
- * Fetches animated album artwork (.mp4) from the Apple Music / iTunes catalog
- * and saves an optimized local file inside internal app storage.
- * Designed to be invoked exclusively by MotionArtworkWorker under UNMETERED Wi-Fi constraints.
+ * Fetches real Apple Music animated album covers (editorialVideo / motionDetailSquare)
+ * and saves an optimized local square H.264 `.mp4` file in internal storage for seamless
+ * offline looping in Media3/ExoPlayer.
+ *
+ * Verified Apple Music pipeline:
+ * 1. Query iTunes Search API (song + album fallback) and rank top distinct Apple Music album URLs.
+ * 2. Fetch the Apple Music album page HTML and extract `mvod.itunes.apple.com` `.m3u8` master playlists.
+ * 3. Parse master `.m3u8` to select the square (1:1) `avc1` H.264 SDR variant (preferring 540..1080px).
+ * 4. Parse variant `.m3u8` and read `#EXT-X-MAP:URI="...mp4"` to download the direct `.mp4` loop!
  */
 class MotionArtworkFetcher(private val context: Context) {
 
@@ -53,15 +60,20 @@ class MotionArtworkFetcher(private val context: Context) {
         private const val TAG = "MotionArtworkFetcher"
         private const val ITUNES_BASE_URL = "https://itunes.apple.com/"
         private const val CACHE_DIR_NAME = "motion_artwork"
-        private const val MAX_VIDEO_BYTES = 18L * 1024L * 1024L // 18 MB safety cap per loop
-        private val MP4_URL_REGEX = Regex(
-            """https://[^"'\s\\]+?(?:motion|editorial|video|mv|artwork)[^"'\s\\]*?\.mp4""",
+        private const val MAX_VIDEO_BYTES = 18L * 1024L * 1024L
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+        private val M3U8_URL_REGEX = Regex(
+            """https://mvod\.itunes\.apple\.com/[^"'\s<>\\]+\.m3u8""",
             RegexOption.IGNORE_CASE
         )
-        private val GENERIC_APPLE_MP4_REGEX = Regex(
-            """https://(?:mvod\.itunes\.apple\.com|video-ssl\.itunes\.apple\.com|is\d+-ssl\.mzstatic\.com)[^"'\s\\]+\.mp4""",
+        private val DIRECT_MP4_REGEX = Regex(
+            """https://(?:mvod\.itunes\.apple\.com|video-ssl\.itunes\.apple\.com)[^"'\s<>\\]+\.mp4""",
             RegexOption.IGNORE_CASE
         )
+        private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
+        private val EXT_X_MAP_URI_REGEX = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
     }
 
     private val okHttpClient: OkHttpClient by lazy {
@@ -90,73 +102,187 @@ class MotionArtworkFetcher(private val context: Context) {
         if (title.isBlank()) return MotionArtworkResult.Unavailable
 
         return try {
-            val query = listOf(artist, title, album)
-                .filter { it.isNotBlank() }
-                .take(2)
-                .joinToString(" ")
+            val candidateAlbumUrls = findCandidateAlbumUrls(title = title, artist = artist, album = album)
+            if (candidateAlbumUrls.isEmpty()) return MotionArtworkResult.Unavailable
 
-            val response = itunesApi.searchTrack(term = query)
-            val bestMatch = selectBestMatch(response.results, title, artist)
-                ?: return MotionArtworkResult.Unavailable
-
-            val albumPageUrl = bestMatch.collectionViewUrl
-                ?: return MotionArtworkResult.Unavailable
-
-            val mp4Url = discoverMotionMp4Url(albumPageUrl)
-                ?: return MotionArtworkResult.Unavailable
-
-            val destination = downloadToCache(trackKey, mp4Url)
-            if (destination != null && destination.exists() && destination.length() > 1024L) {
-                MotionArtworkResult.Success(destination.absolutePath)
-            } else {
-                MotionArtworkResult.Unavailable
+            // Check top 3 distinct Apple Music album pages until we find an animated cover
+            for (albumUrl in candidateAlbumUrls.take(3)) {
+                val mp4Url = resolveMotionMp4FromAlbumPage(albumUrl)
+                if (!mp4Url.isNullOrBlank()) {
+                    val savedFile = downloadToCache(trackKey, mp4Url)
+                    if (savedFile != null && savedFile.exists() && savedFile.length() > 4096L) {
+                        Log.i(TAG, "Cached Apple Music motion cover for $trackKey -> ${savedFile.name} (${savedFile.length()} bytes)")
+                        return MotionArtworkResult.Success(savedFile.absolutePath)
+                    }
+                }
             }
+            MotionArtworkResult.Unavailable
         } catch (e: java.io.IOException) {
-            Log.w(TAG, "Network error fetching motion artwork for $trackKey: ${e.message}")
+            Log.w(TAG, "Network error fetching Apple Music motion cover for $trackKey: ${e.message}")
             MotionArtworkResult.TransientError(e.message ?: "Network error")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed fetching motion artwork for $trackKey", e)
+            Log.w(TAG, "Failed fetching Apple Music motion cover for $trackKey", e)
             MotionArtworkResult.Unavailable
         }
     }
 
-    private fun selectBestMatch(
-        results: List<ItunesTrackResult>,
+    private suspend fun findCandidateAlbumUrls(
         title: String,
-        artist: String
-    ): ItunesTrackResult? {
-        if (results.isEmpty()) return null
-        val normTitle = title.trim().lowercase()
-        val normArtist = artist.trim().lowercase()
+        artist: String,
+        album: String
+    ): List<String> {
+        val cleanTitle = cleanTrackString(title)
+        val cleanArtist = cleanTrackString(artist)
+        val cleanAlbum = cleanTrackString(album)
 
-        return results.firstOrNull { item ->
-            val itemTitle = item.trackName?.lowercase().orEmpty()
-            val itemArtist = item.artistName?.lowercase().orEmpty()
-            itemTitle.contains(normTitle) && (normArtist.isBlank() || itemArtist.contains(normArtist))
-        } ?: results.firstOrNull { !it.collectionViewUrl.isNullOrBlank() }
+        val rawResults = mutableListOf<ItunesTrackResult>()
+
+        // 1. Search by artist + title
+        val songQuery = listOf(cleanArtist, cleanTitle).filter { it.isNotBlank() }.joinToString(" ")
+        if (songQuery.isNotBlank()) {
+            rawResults += itunesApi.searchCatalog(term = songQuery, entity = "song", limit = 10).results
+        }
+
+        // 2. Also search by artist + album if album metadata is present
+        if (cleanAlbum.isNotBlank() && !cleanAlbum.equals(cleanTitle, ignoreCase = true)) {
+            val albumQuery = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
+            rawResults += itunesApi.searchCatalog(term = albumQuery, entity = "album", limit = 5).results
+        }
+
+        if (rawResults.isEmpty()) return emptyList()
+
+        val normTitle = cleanTitle.lowercase()
+        val normArtist = cleanArtist.lowercase()
+        val normAlbum = cleanAlbum.lowercase()
+        val titleWantsRemix = normTitle.contains("remix")
+
+        val scored = rawResults
+            .filter { !it.collectionViewUrl.isNullOrBlank() }
+            .map { item ->
+                val itemTitle = item.trackName?.lowercase().orEmpty()
+                val itemArtist = item.artistName?.lowercase().orEmpty()
+                val itemAlbum = item.collectionName?.lowercase().orEmpty()
+                var score = 0
+                if (normArtist.isNotBlank() && itemArtist.contains(normArtist)) score += 30
+                if (normTitle.isNotBlank() && itemTitle.contains(normTitle)) score += 25
+                if (normAlbum.isNotBlank() && itemAlbum.contains(normAlbum)) score += 40
+                if (!titleWantsRemix && (itemTitle.contains("remix") || itemAlbum.contains("remix") || itemAlbum.contains("karaoke") || itemAlbum.contains("tribute"))) {
+                    score -= 35
+                }
+                // Strip ?i=... track parameter so Apple Music serves the full album page with motion cover
+                val cleanUrl = item.collectionViewUrl!!.substringBefore("?")
+                cleanUrl to score
+            }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinct()
+
+        return scored
     }
 
-    /**
-     * Parses the public Apple Music album page metadata looking for square/editorial
-     * motion artwork MP4 streams hosted on Apple's media CDN.
-     */
-    private fun discoverMotionMp4Url(albumPageUrl: String): String? {
-        val request = Request.Builder()
-            .url(albumPageUrl)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+    private fun resolveMotionMp4FromAlbumPage(albumPageUrl: String): String? {
+        val html = httpGetString(albumPageUrl) ?: return null
+        val unescaped = html.replace("\\u002F", "/").replace("\\/", "/")
+
+        val masterPlaylists = M3U8_URL_REGEX.findAll(unescaped)
+            .map { it.value }
+            .distinct()
+            .toList()
+
+        if (masterPlaylists.isNotEmpty()) {
+            // Inspect all master playlists on the album page; prefer a 1:1 square H.264 stream
+            var fallbackVariantUrl: String? = null
+            for (masterUrl in masterPlaylists) {
+                val selection = selectBestVariantFromMaster(masterUrl) ?: continue
+                if (selection.isSquare) {
+                    val directMp4 = extractMp4FromVariantPlaylist(selection.variantUrl)
+                    if (!directMp4.isNullOrBlank()) return directMp4
+                } else if (fallbackVariantUrl == null) {
+                    fallbackVariantUrl = selection.variantUrl
+                }
+            }
+            if (fallbackVariantUrl != null) {
+                val directMp4 = extractMp4FromVariantPlaylist(fallbackVariantUrl)
+                if (!directMp4.isNullOrBlank()) return directMp4
+            }
+        }
+
+        // Fallback if a direct MP4 link appears in page metadata
+        return DIRECT_MP4_REGEX.find(unescaped)?.value
+    }
+
+    private data class VariantSelection(
+        val variantUrl: String,
+        val isSquare: Boolean,
+        val width: Int
+    )
+
+    private fun selectBestVariantFromMaster(masterUrl: String): VariantSelection? {
+        val body = httpGetString(masterUrl) ?: return null
+        val lines = body.lines().map { it.trim() }
+        val base = masterUrl.substringBeforeLast("/") + "/"
+
+        val candidates = mutableListOf<VariantSelection>()
+        for (i in lines.indices) {
+            val line = lines[i]
+            if (!line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) continue
+            if (i + 1 >= lines.size) continue
+            val uriLine = lines[i + 1]
+            if (uriLine.isBlank() || uriLine.startsWith("#")) continue
+
+            // Prefer H.264 (avc1) SDR for universal hardware decoding on Topway TS10 Android 10
+            val isAvc = line.contains("avc1", ignoreCase = true)
+            if (!isAvc) continue
+
+            val resMatch = RESOLUTION_REGEX.find(line)
+            val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val isSquare = w > 0 && h > 0 && kotlin.math.abs(w - h) <= 16
+            val fullUri = if (uriLine.startsWith("http")) uriLine else base + uriLine
+            candidates += VariantSelection(variantUrl = fullUri, isSquare = isSquare, width = w)
+        }
+
+        if (candidates.isEmpty()) return null
+
+        // Prefer square 1:1 streams around 640..960px (crisp on 1280x800, ~2–4 MB)
+        return candidates
+            .sortedWith(
+                compareByDescending<VariantSelection> { it.isSquare }
+                    .thenBy { kotlin.math.abs(it.width - 768) }
             )
+            .firstOrNull()
+    }
+
+    private fun extractMp4FromVariantPlaylist(variantUrl: String): String? {
+        val body = httpGetString(variantUrl) ?: return null
+        val base = variantUrl.substringBeforeLast("/") + "/"
+
+        // Apple Music VOD HLS playlists use #EXT-X-MAP:URI="...-.mp4" pointing to the complete single MP4 file
+        for (line in body.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
+                val uri = EXT_X_MAP_URI_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+                if (!uri.isNullOrBlank()) {
+                    return if (uri.startsWith("http")) uri else base + uri
+                }
+            }
+        }
+
+        // Secondary check: non-comment .mp4 line
+        val directSegment = body.lines()
+            .map { it.trim() }
+            .firstOrNull { !it.startsWith("#") && it.endsWith(".mp4", ignoreCase = true) }
+        return directSegment?.let { if (it.startsWith("http")) it else base + it }
+    }
+
+    private fun httpGetString(url: String): String? {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", DESKTOP_UA)
+            .header("Accept-Language", "es-MX,es;q=0.9,en;q=0.8")
             .build()
-
-        okHttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val body = response.body?.string().orEmpty()
-            if (body.isBlank()) return null
-
-            val unescaped = body.replace("\\u002F", "/").replace("\\/", "/")
-            return MP4_URL_REGEX.find(unescaped)?.value
-                ?: GENERIC_APPLE_MP4_REGEX.find(unescaped)?.value
+        return okHttpClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) null else resp.body?.string()
         }
     }
 
@@ -166,7 +292,11 @@ class MotionArtworkFetcher(private val context: Context) {
         val finalFile = File(cacheDir, fileName)
         val tempFile = File(cacheDir, "$fileName.tmp")
 
-        val request = Request.Builder().url(mp4Url).build()
+        val request = Request.Builder()
+            .url(mp4Url)
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+
         okHttpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
             val contentLength = response.body?.contentLength() ?: -1L
@@ -194,6 +324,13 @@ class MotionArtworkFetcher(private val context: Context) {
 
         if (finalFile.exists()) finalFile.delete()
         return if (tempFile.renameTo(finalFile)) finalFile else null
+    }
+
+    private fun cleanTrackString(raw: String): String {
+        return raw
+            .replace(Regex("""\((?:feat\.|ft\.|with)[^)]*\)""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[[^\]]*]"""), "")
+            .trim()
     }
 
     private fun sha256Short(input: String): String {
