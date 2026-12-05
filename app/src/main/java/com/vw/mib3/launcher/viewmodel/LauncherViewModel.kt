@@ -281,6 +281,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             if (retryUnavailable) {
                 trackCacheDao.resetUnavailableToPending()
             }
+            mediaRepository.syncAllPendingTracksImmediatelyIfWifi()
             MotionArtworkWorker.enqueueWifiOnlySync(app, replaceExisting = true)
         }
     }

@@ -8,7 +8,9 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -35,14 +37,12 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * Priority-aware MediaSession & Topway ZLink repository:
- * - Priority 1: ZLink / Android Auto / CarPlay / Bluetooth (`com.zjinnova.zlink`, `gearhead`, `com.tw.bt`)
- *   via MediaSessionManager, MediaNotificationListener, OR TopwayProjectionReceiver broadcasts.
- * - Priority 2: System/local players (Spotify, Apple Music, YouTube Music, BitChord, etc.).
- * - Universal transport controls: uses MediaController when bound, with AudioManager media-key fallback
- *   so Previous / Play-Pause / Next ALWAYS work with Android Auto, CarPlay, ZLink, and Bluetooth!
- * - Animated covers: if connected to Wi-Fi, downloads the Apple Music square MP4 IMMEDIATELY so it starts
- *   playing right away; if offline / mobile data, queues PENDING in Room + WorkManager (UNMETERED).
+ * Priority-aware MediaSession & Topway ZLink repository with offline-first Apple Music motion cache:
+ * - Saves every downloaded animated `.mp4` permanently to internal storage (`filesDir/motion_artwork`)
+ *   and Room (`TrackCacheEntity = CACHED`) so offline playback works instantaneously without internet.
+ * - Any track played while offline is stored in Room as `PENDING`.
+ * - A live `ConnectivityManager.NetworkCallback` watching `TRANSPORT_WIFI` (plus WorkManager UNMETERED
+ *   backup) immediately syncs ALL queued `PENDING` tracks the moment Wi-Fi connects!
  */
 class MediaSessionRepository(
     private val context: Context,
@@ -70,15 +70,32 @@ class MediaSessionRepository(
     private var latestControllers: List<MediaController> = emptyList()
     private var latestNotificationMedia: NotificationMediaSnapshot? = null
     private var trackCacheObserverJob: Job? = null
-    private var immediateFetchJob: Job? = null
+    private var wifiBatchSyncJob: Job? = null
+    private var systemSettingsPollJob: Job? = null
     private var isListening = false
     private var isReceiverRegistered = false
+    private var isWifiCallbackRegistered = false
 
     private val _nowPlaying = MutableStateFlow(NowPlayingState())
     val nowPlaying: StateFlow<NowPlayingState> = _nowPlaying.asStateFlow()
 
     private val _mediaDebugSummary = MutableStateFlow("Media: sin sesiones activas")
     val mediaDebugSummary: StateFlow<String> = _mediaDebugSummary.asStateFlow()
+
+    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            Log.i(TAG, "Wi-Fi connected! Triggering immediate sync of all queued offline covers.")
+            syncAllPendingTracksImmediatelyIfWifi()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                syncAllPendingTracksImmediatelyIfWifi()
+            }
+        }
+    }
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
@@ -103,6 +120,7 @@ class MediaSessionRepository(
 
     init {
         observeProjectionBridge()
+        registerWifiAutoSyncCallback()
         startProgressTicker()
     }
 
@@ -115,9 +133,29 @@ class MediaSessionRepository(
         }
     }
 
+    private fun registerWifiAutoSyncCallback() {
+        if (isWifiCallbackRegistered) return
+        val cm = connectivityManager ?: return
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.registerNetworkCallback(request, wifiNetworkCallback)
+            isWifiCallbackRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to register Wi-Fi NetworkCallback", e)
+        }
+    }
+
     fun start() {
         registerProjectionReceiver()
+        TopwayProjectionReceiver.requestZLinkHandshake(context)
+        startTopwaySystemSettingsPoller()
         MediaNotificationListener.requestRebindIfPermitted(context)
+
+        if (isOnWifiNow()) {
+            syncAllPendingTracksImmediatelyIfWifi()
+        }
 
         if (isListening) return
         val manager = mediaSessionManager ?: return
@@ -138,6 +176,7 @@ class MediaSessionRepository(
     }
 
     fun stop() {
+        systemSettingsPollJob?.cancel()
         if (isListening) {
             try {
                 mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
@@ -146,7 +185,24 @@ class MediaSessionRepository(
             isListening = false
         }
         unregisterProjectionReceiver()
+        if (isWifiCallbackRegistered) {
+            try {
+                connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback)
+            } catch (_: Exception) {
+            }
+            isWifiCallbackRegistered = false
+        }
         detachController()
+    }
+
+    private fun startTopwaySystemSettingsPoller() {
+        systemSettingsPollJob?.cancel()
+        systemSettingsPollJob = scope.launch {
+            while (isActive) {
+                TopwayProjectionReceiver.pollTopwaySystemSettings(context)
+                delay(2_000L)
+            }
+        }
     }
 
     private fun registerProjectionReceiver() {
@@ -435,17 +491,45 @@ class MediaSessionRepository(
     }
 
     /**
-     * Checks local Room cache for animated MP4 cover:
-     * - If CACHED and file exists -> plays immediately.
-     * - If missing & currently on Wi-Fi -> downloads IMMEDIATELY in background coroutine so the user
-     *   sees the Apple Music animated cover on the current song right away!
-     * - If missing & NOT on Wi-Fi -> marks PENDING in Room and enqueues WorkManager (UNMETERED)
-     *   so it syncs automatically the moment Wi-Fi connects.
+     * Downloads EVERY track stored as PENDING in Room immediately while Wi-Fi is active,
+     * saving `.mp4` files permanently to internal storage for offline playback next time.
      */
+    fun syncAllPendingTracksImmediatelyIfWifi() {
+        if (!isOnWifiNow()) {
+            MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
+            return
+        }
+        if (wifiBatchSyncJob?.isActive == true) return
+
+        wifiBatchSyncJob = scope.launch {
+            val pending = trackCacheDao.getPendingTracks()
+            if (pending.isEmpty()) return@launch
+            Log.i(TAG, "Syncing ${pending.size} pending animated covers immediately on Wi-Fi")
+
+            for (track in pending) {
+                if (!isActive || !isOnWifiNow()) {
+                    MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+                    break
+                }
+                when (val outcome = motionFetcher.fetchAndCache(track.trackKey, track.title, track.artist, track.album)) {
+                    is MotionArtworkResult.Success -> {
+                        trackCacheDao.updateStatus(track.trackKey, TrackCacheStatus.CACHED, outcome.localFilePath)
+                    }
+                    is MotionArtworkResult.Unavailable -> {
+                        trackCacheDao.updateStatus(track.trackKey, TrackCacheStatus.UNAVAILABLE, null)
+                    }
+                    is MotionArtworkResult.TransientError -> {
+                        // Keep PENDING in Room so next Wi-Fi session retries!
+                        MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleNewTrackForMotionCache(title: String, artist: String, album: String) {
         val trackKey = TrackCacheEntity.buildKey(artist, title)
         trackCacheObserverJob?.cancel()
-        immediateFetchJob?.cancel()
 
         scope.launch {
             val existing = trackCacheDao.getByKey(trackKey)
@@ -466,6 +550,7 @@ class MediaSessionRepository(
                 existing.status == TrackCacheStatus.CACHED -> {
                     val path = existing.localFilePath
                     if (!path.isNullOrBlank() && File(path).exists()) {
+                        // Works 100% OFFLINE straight from permanent internal cache!
                         _nowPlaying.update { it.copy(animatedArtworkPath = path) }
                         false
                     } else {
@@ -479,24 +564,9 @@ class MediaSessionRepository(
 
             if (needsFetch) {
                 if (isOnWifiNow()) {
-                    // On Wi-Fi: fetch THIS track immediately + flush any other pending tracks
-                    immediateFetchJob = scope.launch {
-                        when (val outcome = motionFetcher.fetchAndCache(trackKey, title, artist, album)) {
-                            is MotionArtworkResult.Success -> {
-                                trackCacheDao.updateStatus(trackKey, TrackCacheStatus.CACHED, outcome.localFilePath)
-                            }
-                            is MotionArtworkResult.Unavailable -> {
-                                trackCacheDao.updateStatus(trackKey, TrackCacheStatus.UNAVAILABLE, null)
-                            }
-                            is MotionArtworkResult.TransientError -> {
-                                MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
-                            }
-                        }
-                        // Also process any older queued tracks while Wi-Fi is connected
-                        MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
-                    }
+                    syncAllPendingTracksImmediatelyIfWifi()
                 } else {
-                    // No Wi-Fi (offline or cellular): strictly defer to WorkManager UNMETERED constraint
+                    // Offline / cellular: stay PENDING in Room database + schedule Wi-Fi WorkManager
                     MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
                 }
             }

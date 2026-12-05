@@ -45,16 +45,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.exoplayer.ExoPlayer
 import com.vw.mib3.launcher.data.media.NowPlayingState
 import com.vw.mib3.launcher.ui.theme.VwColors
 
 /**
  * Bottom-Right "AHORA SUENA" Card on Home.
- * Tapping the square artwork area expands the Now Playing view above the bottom dock.
+ * Shares a continuous ExoPlayer instance with ExpandedNowPlayingView so tapping the artwork
+ * expands smoothly without pausing or reloading the animated cover.
  */
 @Composable
 fun NowPlayingCard(
     nowPlaying: NowPlayingState,
+    sharedMotionPlayer: ExoPlayer?,
     notificationAccessGranted: Boolean,
     onArtworkClick: () -> Unit,
     onPrevious: () -> Unit,
@@ -73,7 +76,7 @@ fun NowPlayingCard(
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Header
+            // Clean Header (no MOTION text)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -87,28 +90,14 @@ fun NowPlayingCard(
                     letterSpacing = 1.0.sp
                 )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (nowPlaying.animatedArtworkPath != null) {
-                        Text(
-                            text = "MOTION",
-                            color = VwColors.GtiRed,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.1.sp
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Default.OpenInFull,
-                        contentDescription = "Expandir Ahora Suena",
-                        tint = VwColors.TextSecondary,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable(onClick = onArtworkClick)
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Default.OpenInFull,
+                    contentDescription = "Expandir Ahora Suena",
+                    tint = VwColors.TextSecondary,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable(onClick = onArtworkClick)
+                )
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -120,7 +109,6 @@ fun NowPlayingCard(
                     .weight(1f),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Clickable Square Album Artwork Container (expands Now Playing above the dock)
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
@@ -135,13 +123,11 @@ fun NowPlayingCard(
                         .clickable(onClick = onArtworkClick),
                     contentAlignment = Alignment.Center
                 ) {
-                    val videoPath = nowPlaying.animatedArtworkPath
                     val staticBitmap = nowPlaying.staticArtwork
-
                     when {
-                        !videoPath.isNullOrBlank() -> {
-                            MotionArtworkPlayer(
-                                localVideoPath = videoPath,
+                        sharedMotionPlayer != null -> {
+                            MotionArtworkSurface(
+                                exoPlayer = sharedMotionPlayer,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -150,7 +136,7 @@ fun NowPlayingCard(
                             val imageBitmap = remember(staticBitmap) { staticBitmap.asImageBitmap() }
                             Image(
                                 bitmap = imageBitmap,
-                                contentDescription = "Carátula del álbum (tocar para expandir)",
+                                contentDescription = "Carátula del álbum",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -169,7 +155,6 @@ fun NowPlayingCard(
 
                 Spacer(modifier = Modifier.width(18.dp))
 
-                // Right Column: Centered Title & Artist, Pure White Controls, Red Progress Bar
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -204,7 +189,6 @@ fun NowPlayingCard(
                         )
                     }
 
-                    // Large Clean Pure-White Transport Controls
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -260,7 +244,6 @@ fun NowPlayingCard(
                         }
                     }
 
-                    // Thin Red Progress Bar
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -286,7 +269,6 @@ fun NowPlayingCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Footer: Source label
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

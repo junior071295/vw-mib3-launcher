@@ -1,5 +1,6 @@
 package com.vw.mib3.launcher.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.EaseInOutSine
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -55,22 +56,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.exoplayer.ExoPlayer
 import com.vw.mib3.launcher.data.media.NowPlayingState
 import com.vw.mib3.launcher.ui.theme.VwColors
 
 /**
  * Expanded "AHORA SUENA" view rendered strictly within the central content area
- * (below the 36dp TopStatusBar and above the 72dp BottomDock — NEVER covering either bar).
+ * (below the 36dp TopStatusBar and above the 72dp BottomDock).
  *
- * Horizontal 1280x800 layout:
- * - Left half: Large square artwork (6dp corners, thin frame) looping cached Apple Music MP4
- *   via Media3/ExoPlayer, or smooth subtle animated static artwork; tap artwork or button to collapse.
- * - Right half: Source badge, tactile "SPATIAL DSP" badge, large title/artist/album, interactive
- *   seekable red progress slider with elapsed & total times, and large pure white transport controls.
+ * Reuses the shared continuous ExoPlayer (zero pause/reload), keeps the artwork completely clean
+ * (no Apple Motion overlay text), and displays the tactile "AUDIO ESPACIAL" badge.
  */
 @Composable
 fun ExpandedNowPlayingView(
     nowPlaying: NowPlayingState,
+    sharedMotionPlayer: ExoPlayer?,
     spatialDspEnabled: Boolean,
     onCollapse: () -> Unit,
     onToggleSpatialDsp: () -> Unit,
@@ -80,7 +80,6 @@ fun ExpandedNowPlayingView(
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Gentle subtle breathing scale animation for static artwork while music plays
     val staticBreathTransition = rememberInfiniteTransition(label = "static_art_breath")
     val staticScale by staticBreathTransition.animateFloat(
         initialValue = 1.0f,
@@ -90,6 +89,17 @@ fun ExpandedNowPlayingView(
             repeatMode = RepeatMode.Reverse
         ),
         label = "static_art_scale"
+    )
+
+    val spatialBg by animateColorAsState(
+        targetValue = if (spatialDspEnabled) VwColors.GtiRed.copy(alpha = 0.24f) else VwColors.DeepBlack.copy(alpha = 0.85f),
+        animationSpec = tween(220),
+        label = "spatial_bg"
+    )
+    val spatialBorder by animateColorAsState(
+        targetValue = if (spatialDspEnabled) VwColors.GtiRed else VwColors.MetallicBorder,
+        animationSpec = tween(220),
+        label = "spatial_border"
     )
 
     var isDraggingSlider by remember { mutableStateOf(false) }
@@ -119,7 +129,7 @@ fun ExpandedNowPlayingView(
                 horizontalArrangement = Arrangement.spacedBy(32.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // LEFT HALF: Large Square Artwork (Motion MP4 loop or HD static with smooth animation)
+                // LEFT HALF: Large Clean Square Artwork (zero overlay badges; tap to collapse)
                 Box(
                     modifier = Modifier
                         .weight(0.46f)
@@ -138,8 +148,8 @@ fun ExpandedNowPlayingView(
                             )
                             .border(
                                 width = 1.5.dp,
-                                color = if (nowPlaying.animatedArtworkPath != null) {
-                                    VwColors.GtiRed.copy(alpha = 0.78f)
+                                color = if (sharedMotionPlayer != null) {
+                                    VwColors.GtiRed.copy(alpha = 0.72f)
                                 } else {
                                     VwColors.MetallicBorder
                                 },
@@ -148,13 +158,11 @@ fun ExpandedNowPlayingView(
                             .clickable(onClick = onCollapse),
                         contentAlignment = Alignment.Center
                     ) {
-                        val videoPath = nowPlaying.animatedArtworkPath
                         val staticBitmap = nowPlaying.staticArtwork
-
                         when {
-                            !videoPath.isNullOrBlank() -> {
-                                MotionArtworkPlayer(
-                                    localVideoPath = videoPath,
+                            sharedMotionPlayer != null -> {
+                                MotionArtworkSurface(
+                                    exoPlayer = sharedMotionPlayer,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -163,7 +171,7 @@ fun ExpandedNowPlayingView(
                                 val imageBitmap = remember(staticBitmap) { staticBitmap.asImageBitmap() }
                                 Image(
                                     bitmap = imageBitmap,
-                                    contentDescription = "Carátula ampliada (tocar para contraer)",
+                                    contentDescription = "Carátula ampliada",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -193,29 +201,10 @@ fun ExpandedNowPlayingView(
                                 }
                             }
                         }
-
-                        // Subtle collapse badge in top-left corner of artwork
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(10.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(Color(0xB3080808))
-                                .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = if (nowPlaying.animatedArtworkPath != null) "APPLE MOTION • TOCAR PARA CONTRAER" else "TOCAR PARA CONTRAER",
-                                color = VwColors.PureWhite.copy(alpha = 0.88f),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp
-                            )
-                        }
                     }
                 }
 
-                // RIGHT HALF: Source + SPATIAL DSP + Collapse, Large Track Metadata, Interactive Slider, Big Controls
+                // RIGHT HALF: Source + AUDIO ESPACIAL + Collapse, Track Metadata, Slider, Big Controls
                 Column(
                     modifier = Modifier
                         .weight(0.54f)
@@ -223,7 +212,6 @@ fun ExpandedNowPlayingView(
                         .padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Top Row: Active Source Chip + Tactile SPATIAL DSP Badge + Collapse Button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -258,35 +246,25 @@ fun ExpandedNowPlayingView(
                                 )
                             }
 
-                            // Tactile SPATIAL DSP Toggle Badge
+                            // Tactile AUDIO ESPACIAL Toggle Badge
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
-                                    .background(
-                                        if (spatialDspEnabled) {
-                                            VwColors.GtiRed.copy(alpha = 0.24f)
-                                        } else {
-                                            VwColors.DeepBlack.copy(alpha = 0.85f)
-                                        }
-                                    )
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (spatialDspEnabled) VwColors.GtiRed else VwColors.MetallicBorder,
-                                        shape = RoundedCornerShape(4.dp)
-                                    )
+                                    .background(spatialBg)
+                                    .border(1.dp, spatialBorder, RoundedCornerShape(4.dp))
                                     .clickable(onClick = onToggleSpatialDsp)
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.SurroundSound,
-                                    contentDescription = "Spatial DSP",
+                                    contentDescription = "Audio Espacial",
                                     tint = if (spatialDspEnabled) VwColors.GtiRed else VwColors.TextMuted,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "SPATIAL DSP",
+                                    text = "AUDIO ESPACIAL",
                                     color = if (spatialDspEnabled) VwColors.PureWhite else VwColors.TextSecondary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
@@ -322,7 +300,7 @@ fun ExpandedNowPlayingView(
                         }
                     }
 
-                    // Middle: Large Track Title, Artist, and Album
+                    // Track Title, Artist, and Album
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -357,7 +335,7 @@ fun ExpandedNowPlayingView(
                         }
                     }
 
-                    // Interactive Seekable Red Progress Bar + Elapsed / Total Timestamps
+                    // Interactive Seekable Red Progress Bar + Timestamps
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Slider(
                             value = displayedProgress.coerceIn(0f, 1f),

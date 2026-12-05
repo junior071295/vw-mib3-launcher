@@ -26,15 +26,14 @@ import kotlinx.coroutines.launch
  * Native Topway TS10 CAN Bus repository using explicit AIDL binding to
  * `com.tw.carinfoservice` (`com.tw.carinfoservice.CarService.Bind`).
  *
- * Key reliability fixes for Topway TS10 + VW Gol:
- * - Calls `registerCarServiceCallBack`, `pauseData(cb, false)`, `getData()`, and `requestData()` on connect,
- *   plus periodic `requestData()` heartbeats every 2s so engine RPM/speed/coolant stay fresh.
- * - Every single AIDL getter inside the 250ms polling backup is individually wrapped in `safeCall {}`,
- *   so one unsupported getter on VW Gol (e.g. oil temp) NEVER aborts reading RPM, speed, coolant, or voltage.
- * - Handbrake polarity inverted (`!mHandbrake` / `getHandbrake() == 0`).
- * - Turn signals fixed so Left lights Left and Right lights Right (`onLeft_Turn_Signal` direct,
- *   `onTurn_Signal`: 2=LEFT, 1=RIGHT, 3=HAZARD, 0/-1=OFF), plus optional `invertTurnSignals` toggle.
- * - Automatic L/100km -> km/L conversion (`100f / value`) and live odometer/trip integration.
+ * Reliability improvements for Topway TS10 + VW Gol:
+ * - Calls `registerCarServiceCallBack`, `getData()`, and `requestData()` on connect, on resume,
+ *   and periodically every ~2.5s so the Topway MCU keeps querying dynamic VW engine/cluster frames
+ *   (RPM, speed, odometer, coolant temp, oil temp) rather than only body events.
+ * - Isolates every single AIDL getter inside `safeCall {}` so an unsupported getter never aborts polling.
+ * - Handles both `[value, unit]` and `[flag, value]` Topway array layouts safely.
+ * - Captures `onExpand(Bundle)` / `onExtendedInterface(Bundle)` telemetry keys and exposes a full
+ *   live diagnostic string for Settings.
  */
 class TopwayCanRepository(
     private val context: Context,
@@ -45,7 +44,7 @@ class TopwayCanRepository(
         private const val TOPWAY_PACKAGE = "com.tw.carinfoservice"
         private const val TOPWAY_BIND_ACTION = "com.tw.carinfoservice.CarService.Bind"
         private const val POLLING_INTERVAL_MS = 250L
-        private const val REQUEST_DATA_EVERY_N_POLLS = 8 // every 2 seconds
+        private const val REFRESH_DATA_EVERY_N_POLLS = 10 // every 2.5 seconds
         private const val DISTANCE_INTEGRATION_MS = 500L
         private const val ODOMETER_PERSIST_INTERVAL_MS = 8_000L
         private const val RECONNECT_DELAY_MS = 4_000L
@@ -65,6 +64,10 @@ class TopwayCanRepository(
     private var lastDoorCallbackMs = 0L
     @Volatile
     private var lastTurnCallbackMs = 0L
+    @Volatile
+    private var callbackHits = 0
+    @Volatile
+    private var lastExpandKeys = ""
     @Volatile
     private var invertTurnSignals = false
     @Volatile
@@ -106,6 +109,7 @@ class TopwayCanRepository(
     private val serviceCallback = object : CarServiceCallBack.Stub() {
 
         override fun onElectricVoltage(mVoltage: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mVoltage) && mVoltage > 0f) {
                 updateReal {
                     it.copy(
@@ -117,6 +121,7 @@ class TopwayCanRepository(
         }
 
         override fun onOriginalCarVoltage(mVoltage: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mVoltage) && mVoltage > 0f) {
                 updateReal {
                     it.copy(
@@ -128,16 +133,19 @@ class TopwayCanRepository(
         }
 
         override fun onHeadlight(mHeadlight: Boolean) {
+            callbackHits++
             updateReal { it.copy(headlightsOn = mHeadlight) }
         }
 
         override fun onDrivingTime(mDrivingTime: Int) {
+            callbackHits++
             if (mDrivingTime >= 0) {
                 updateReal { it.copy(drivingTimeMinutes = mDrivingTime) }
             }
         }
 
         override fun onTotal_Mileage(mTotal_Mileage: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mTotal_Mileage) && mTotal_Mileage > 0f) {
                 hasValidCanOdometer = true
                 updateReal {
@@ -159,12 +167,14 @@ class TopwayCanRepository(
         }
 
         override fun onRecharge_Mileage(mRecharge_Mileage: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mRecharge_Mileage) && mRecharge_Mileage >= 0f) {
                 updateReal { it.copy(rangeKm = mRecharge_Mileage) }
             }
         }
 
         override fun onAverage_Fuel_Consumption(mAverage_Fuel_Consumption: Float, mUnit: String?) {
+            callbackHits++
             val kmL = toKmPerLiter(mAverage_Fuel_Consumption, mUnit) ?: return
             updateReal { it.copy(avgFuelKmL = kmL) }
         }
@@ -173,6 +183,7 @@ class TopwayCanRepository(
             mAverage_Fuel_Consumption: Float,
             mUnit: String?
         ) {
+            callbackHits++
             val kmL = toKmPerLiter(mAverage_Fuel_Consumption, mUnit) ?: return
             updateReal { current ->
                 if (current.avgFuelKmL <= 0f) current.copy(avgFuelKmL = kmL) else current
@@ -180,31 +191,35 @@ class TopwayCanRepository(
         }
 
         override fun onInstant_Fuel_Consumption(mInstant_Fuel_Consumption: Float, mUnit: String?) {
+            callbackHits++
             val kmL = toKmPerLiter(mInstant_Fuel_Consumption, mUnit) ?: return
             updateReal { it.copy(instantFuelKmL = kmL) }
         }
 
         override fun onGear_Information(mGear_Information: Int) {
+            callbackHits++
             if (mGear_Information >= 0) {
                 updateReal { it.copy(gear = mGear_Information) }
             }
         }
 
         override fun onMain_Driving_Seat_Belt(mMain_Driving_Seat_Belt: Boolean) {
+            callbackHits++
             updateReal { it.copy(driverSeatbeltWarning = mMain_Driving_Seat_Belt) }
         }
 
         override fun onCo_Pilot_Seat_Belt(mCo_Pilot_Seat_Belt: Boolean) {
+            callbackHits++
             updateReal { it.copy(passengerSeatbeltWarning = mCo_Pilot_Seat_Belt) }
         }
 
-        // VW Gol CAN polarity fix: inverted boolean
         override fun onHandbrake(mHandbrake: Boolean) {
+            callbackHits++
             updateReal { it.copy(handbrakeEngaged = !mHandbrake) }
         }
 
-        // Direct Left / Right turn signal callbacks (with optional user invert setting)
         override fun onLeft_Turn_Signal(mLeft_Turn_Signal: Boolean) {
+            callbackHits++
             lastTurnCallbackMs = System.currentTimeMillis()
             updateReal {
                 if (invertTurnSignals) it.copy(rightTurnSignal = mLeft_Turn_Signal)
@@ -213,6 +228,7 @@ class TopwayCanRepository(
         }
 
         override fun onRight_Turn_Signal(mRight_Turn_Signal: Boolean) {
+            callbackHits++
             lastTurnCallbackMs = System.currentTimeMillis()
             updateReal {
                 if (invertTurnSignals) it.copy(leftTurnSignal = mRight_Turn_Signal)
@@ -221,6 +237,7 @@ class TopwayCanRepository(
         }
 
         override fun onDouble_flash(mDouble_flash: Boolean) {
+            callbackHits++
             lastTurnCallbackMs = System.currentTimeMillis()
             updateReal {
                 it.copy(
@@ -231,25 +248,28 @@ class TopwayCanRepository(
             }
         }
 
-        // Corrected VW Gol Topway TS10 mapping: 2=LEFT, 1=RIGHT, 3=HAZARD, 0/-1=OFF
         override fun onTurn_Signal(mTurn_Signal: Int) {
+            callbackHits++
             lastTurnCallbackMs = System.currentTimeMillis()
             applyTurnSignalCode(mTurn_Signal)
         }
 
         override fun onInstantaneous_Speed(mInstantaneous_Speed: Int) {
+            callbackHits++
             if (mInstantaneous_Speed >= 0) {
                 updateReal { it.copy(speedKmh = mInstantaneous_Speed.coerceIn(0, 260)) }
             }
         }
 
         override fun onEngine_Speed(mEngine_Speed: Int) {
+            callbackHits++
             if (mEngine_Speed >= 0) {
                 updateReal { it.copy(rpm = mEngine_Speed.coerceIn(0, 8500)) }
             }
         }
 
         override fun onWater_Temp(mWater_Temp: Int, mUnit: String?) {
+            callbackHits++
             if (mWater_Temp != -1 && mWater_Temp > -40 && mWater_Temp < 200) {
                 updateReal {
                     it.copy(
@@ -261,6 +281,7 @@ class TopwayCanRepository(
         }
 
         override fun onAmbient_Temp(mAmbient_Temp: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mAmbient_Temp) && mAmbient_Temp > -50f && mAmbient_Temp < 85f) {
                 updateReal {
                     it.copy(
@@ -272,12 +293,14 @@ class TopwayCanRepository(
         }
 
         override fun onEngine_Oil_Temp(mEngine_Oil_Temp: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mEngine_Oil_Temp) && mEngine_Oil_Temp > -40f && mEngine_Oil_Temp < 220f) {
                 updateReal { it.copy(oilTempC = mEngine_Oil_Temp) }
             }
         }
 
         override fun onOil_Volume(mOil_Volume: Float, mUnit: String?) {
+            callbackHits++
             if (isValidFloat(mOil_Volume) && mOil_Volume >= 0f) {
                 updateReal {
                     it.copy(
@@ -289,49 +312,67 @@ class TopwayCanRepository(
         }
 
         override fun onVoltageWarning(mVoltageWarning: Boolean) {
+            callbackHits++
             updateReal { it.copy(voltageWarning = mVoltageWarning) }
         }
 
         override fun onCarReverse(mCarReverse: Boolean) {
+            callbackHits++
             updateReal { it.copy(reverseGear = mCarReverse) }
         }
 
         override fun onLeftFrontDoor(mLeftFrontDoor: Boolean) {
+            callbackHits++
             lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(leftFrontDoorOpen = mLeftFrontDoor) }
         }
 
         override fun onRightFrontDoor(mRightFrontDoor: Boolean) {
+            callbackHits++
             lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(rightFrontDoorOpen = mRightFrontDoor) }
         }
 
         override fun onLeftRearDoor(mLeftFrontDoor: Boolean) {
+            callbackHits++
             lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(leftRearDoorOpen = mLeftFrontDoor) }
         }
 
         override fun onRightRearDoor(mRightFrontDoor: Boolean) {
+            callbackHits++
             lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(rightRearDoorOpen = mRightFrontDoor) }
         }
 
         override fun onBackDoor(mBackDoor: Boolean) {
+            callbackHits++
             lastDoorCallbackMs = System.currentTimeMillis()
             updateReal { it.copy(backDoorOpen = mBackDoor) }
         }
 
         override fun onOilWarning(mOilWarning: Boolean) {
+            callbackHits++
             updateReal { it.copy(oilWarning = mOilWarning) }
         }
 
         override fun onWashingFluidWarning(mWashingFluidWarning: Boolean) {
+            callbackHits++
             updateReal { it.copy(washingFluidWarning = mWashingFluidWarning) }
+        }
+
+        override fun onExpand(bundle: Bundle?) {
+            callbackHits++
+            parseExtraBundle(bundle, "expand")
+        }
+
+        override fun onExtendedInterface(bundle: Bundle?) {
+            callbackHits++
+            parseExtraBundle(bundle, "ext")
         }
 
         override fun onElectricity(mElectricity: Float) = Unit
         override fun onCharging(mCharging: Int) = Unit
-        override fun onExpand(bundle: Bundle?) = Unit
         override fun onTransTemp(mTransTemp: Float, mUnit: String?) = Unit
         override fun onIntkeTemp(mIntkeTemp: Float, mUnit: String?) = Unit
         override fun onIntkePressure(mIntkePressure: Float, mUnit: String?) = Unit
@@ -366,7 +407,6 @@ class TopwayCanRepository(
             mLeftRR: Int, mLeftCRR: Int, mLeftCFR: Int, mLeftFR: Int
         ) = Unit
         override fun onTrack(mTrack: Int) = Unit
-        override fun onExtendedInterface(bundle: Bundle?) = Unit
         override fun onMileage_For_This_Drive(mMileage: Float, mUnit: String?) = Unit
     }
 
@@ -379,7 +419,6 @@ class TopwayCanRepository(
 
             scope.launch {
                 safeCall { aidl.registerCarServiceCallBack(serviceCallback) }
-                safeCall { aidl.pauseData(serviceCallback, false) }
                 safeCall { aidl.getData() }
                 safeCall { aidl.requestData() }
                 pollCarServiceOnce(aidl)
@@ -439,9 +478,6 @@ class TopwayCanRepository(
         }
     }
 
-    /**
-     * 250ms backup polling loop with isolated per-getter error handling + periodic requestData() heartbeat.
-     */
     private fun startPollingLoop() {
         pollingJob?.cancel()
         pollingJob = scope.launch {
@@ -449,7 +485,9 @@ class TopwayCanRepository(
             while (isActive) {
                 val aidl = carService
                 if (aidl != null && !simulatorEnabled) {
-                    if (pollCount % REQUEST_DATA_EVERY_N_POLLS == 0) {
+                    // Periodically wake up Topway MCU Vehicle Info CAN page (RPM, odometer, water/oil temp)
+                    if (pollCount % REFRESH_DATA_EVERY_N_POLLS == 0) {
+                        safeCall { aidl.getData() }
                         safeCall { aidl.requestData() }
                     }
                     pollCarServiceOnce(aidl)
@@ -510,6 +548,15 @@ class TopwayCanRepository(
         }
     }
 
+    fun refreshCanStream() {
+        val aidl = carService ?: return
+        scope.launch {
+            safeCall { aidl.getData() }
+            safeCall { aidl.requestData() }
+            pollCarServiceOnce(aidl)
+        }
+    }
+
     fun resetTripOdometer() {
         tripOdometerKm = 0.0
         realState.update { it.copy(tripKm = 0.0) }
@@ -521,7 +568,10 @@ class TopwayCanRepository(
     }
 
     fun bind() {
-        if (isBound) return
+        if (isBound) {
+            refreshCanStream()
+            return
+        }
         val intent = Intent(TOPWAY_BIND_ACTION).apply {
             setPackage(TOPWAY_PACKAGE)
         }
@@ -568,29 +618,61 @@ class TopwayCanRepository(
         }
     }
 
-    /**
-     * Reads every CarServiceAidl getter independently (never aborting the batch if one getter throws),
-     * ignoring -1 sentinels so valid readings are preserved.
-     */
+    private fun parseExtraBundle(bundle: Bundle?, tag: String) {
+        if (bundle == null || bundle.isEmpty) return
+        val keys = bundle.keySet().orEmpty()
+        lastExpandKeys = "$tag(${keys.joinToString(",")})"
+        for (key in keys) {
+            val lower = key.lowercase()
+            val numVal = when (val raw = @Suppress("DEPRECATION") bundle.get(key)) {
+                is Number -> raw.toFloat()
+                is String -> raw.toFloatOrNull()
+                else -> null
+            } ?: continue
+            if (!isValidFloat(numVal)) continue
+
+            when {
+                lower.contains("rpm") || lower.contains("engine_speed") -> {
+                    if (numVal >= 0f) updateReal { it.copy(rpm = numVal.toInt().coerceIn(0, 8500)) }
+                }
+                lower.contains("speed") -> {
+                    if (numVal >= 0f) updateReal { it.copy(speedKmh = numVal.toInt().coerceIn(0, 260)) }
+                }
+                lower.contains("water") || lower.contains("coolant") -> {
+                    if (numVal > -40f && numVal < 200f) updateReal { it.copy(coolantTempC = numVal.toInt()) }
+                }
+                lower.contains("oil_temp") || lower.contains("oiltemp") -> {
+                    if (numVal > -40f && numVal < 220f) updateReal { it.copy(oilTempC = numVal) }
+                }
+                lower.contains("mileage") || lower.contains("odometer") -> {
+                    if (numVal > 0f) {
+                        hasValidCanOdometer = true
+                        updateReal { it.copy(odometerKm = numVal.toDouble(), isUsingOdometerFallback = false) }
+                    }
+                }
+            }
+        }
+    }
+
     private fun pollCarServiceOnce(aidl: CarServiceAidl) {
         val speedArr = safeCall { aidl.instantaneous_Speed }
-        val speedRaw = speedArr?.firstOrNull() ?: -1
+        val speedRaw = extractTopwayInt(speedArr)
         val rpmRaw = safeCall { aidl.engine_Speed } ?: -1
         val waterArr = safeCall { aidl.water_Temp }
-        val waterRaw = waterArr?.firstOrNull() ?: -1f
+        val waterRaw = extractTopwayFloat(waterArr)
         val mileageArr = safeCall { aidl.total_Mileage }
-        val mileageRaw = mileageArr?.firstOrNull() ?: -1
+        val mileageRaw = extractTopwayInt(mileageArr)
         val ambientArr = safeCall { aidl.ambient_Temp }
-        val ambientRaw = ambientArr?.firstOrNull() ?: -1f
+        val ambientRaw = extractTopwayFloat(ambientArr)
         val oilTempArr = safeCall { aidl.engine_Oil_Temp }
-        val oilTempRaw = oilTempArr?.firstOrNull() ?: -1f
+        val oilTempRaw = extractTopwayFloat(oilTempArr)
         val doorMask = safeCall { aidl.door } ?: -1
 
         val voltageRaw = safeCall { aidl.electricVoltage } ?: -1f
         val origVoltageRaw = safeCall { aidl.originalCarVoltage } ?: -1f
         val fuelVolRaw = safeCall { aidl.oil_Volume } ?: -1f
         val rangeArr = safeCall { aidl.recharge_Mileage }
-        val rangeRaw = rangeArr?.firstOrNull() ?: -1
+        val rangeRaw = extractTopwayInt(rangeArr)
         val avgFuelRaw = safeCall { aidl.average_Fuel_Consumption } ?: -1f
         val instFuelRaw = safeCall { aidl.instant_Fuel_Consumption } ?: -1f
         val handbrakeRaw = safeCall { aidl.handbrake } ?: -1
@@ -667,7 +749,6 @@ class TopwayCanRepository(
                 rangeKm = if (rangeRaw >= 0) rangeRaw.toFloat() else current.rangeKm,
                 avgFuelKmL = newAvgKmL,
                 instantFuelKmL = newInstKmL,
-                // Inverted VW Gol handbrake polarity: 0 = engaged, 1 = released, -1 = ignore
                 handbrakeEngaged = when (handbrakeRaw) {
                     0 -> true
                     1 -> false
@@ -692,21 +773,35 @@ class TopwayCanRepository(
         }
 
         _canDebugSummary.value = buildString {
-            append("CAN OK | spd=")
-            append(speedArr?.contentToString() ?: "null")
-            append(" rpm=$rpmRaw water=")
-            append(waterArr?.contentToString() ?: "null")
-            append(" odo=")
-            append(mileageArr?.contentToString() ?: "null")
-            append(" V=$effectiveVoltage fuel=$fuelVolRaw turn=$turnSignalRaw(L=$leftTurnRaw,R=$rightTurnRaw) hb=$handbrakeRaw door=$doorMask")
+            append("CAN OK (cb=$callbackHits) | spd=${speedArr?.contentToString()} rpm=$rpmRaw ")
+            append("water=${waterArr?.contentToString()} oil=${oilTempArr?.contentToString()} ")
+            append("odo=${mileageArr?.contentToString()} V=$effectiveVoltage fuel=$fuelVolRaw ")
+            append("turn=$turnSignalRaw(L=$leftTurnRaw,R=$rightTurnRaw) hb=$handbrakeRaw")
+            if (lastExpandKeys.isNotBlank()) append(" $lastExpandKeys")
         }
     }
 
     /**
-     * VW Gol Topway TS10 turn signal mapping:
-     * Default (invertTurnSignals=false): 2 = LEFT, 1 = RIGHT, 3 = HAZARD, 0/-1 = OFF.
-     * Optional user override (invertTurnSignals=true): swaps 1 and 2.
+     * Handles both `[value, unit]` and `[flag/unit, value]` array layouts returned by Topway TS10 AIDL getters.
      */
+    private fun extractTopwayInt(arr: IntArray?): Int {
+        if (arr == null || arr.isEmpty()) return -1
+        val v0 = arr[0]
+        if (arr.size >= 2 && (v0 == 0 || v0 == 1) && arr[1] > 1) {
+            return arr[1]
+        }
+        return v0
+    }
+
+    private fun extractTopwayFloat(arr: FloatArray?): Float {
+        if (arr == null || arr.isEmpty()) return -1f
+        val v0 = arr[0]
+        if (arr.size >= 2 && (v0 == 0f || v0 == 1f) && arr[1] > 1f) {
+            return arr[1]
+        }
+        return v0
+    }
+
     private fun applyTurnSignalCode(code: Int) {
         updateReal {
             val leftCode = if (invertTurnSignals) 1 else 2
@@ -741,7 +836,6 @@ class TopwayCanRepository(
         val hazard = if (hazardRaw == 0 || hazardRaw == 1) hazardRaw == 1 else current.hazardLights
         if (hazard) return Triple(true, true, true)
 
-        // Direct mapping for individual left/right getters (with optional user invert setting)
         val rawLeft = if (leftTurnRaw == 0 || leftTurnRaw == 1) leftTurnRaw == 1 else current.leftTurnSignal
         val rawRight = if (rightTurnRaw == 0 || rightTurnRaw == 1) rightTurnRaw == 1 else current.rightTurnSignal
         return if (invertTurnSignals) Triple(rawRight, rawLeft, false) else Triple(rawLeft, rawRight, false)

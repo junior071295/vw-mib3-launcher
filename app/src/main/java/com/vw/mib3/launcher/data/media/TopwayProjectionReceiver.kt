@@ -8,17 +8,19 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import com.vw.mib3.launcher.data.navigation.ManeuverDirection
 import com.vw.mib3.launcher.data.navigation.NavigationRepository
 import com.vw.mib3.launcher.data.navigation.NavigationState
 
 /**
- * Dynamic BroadcastReceiver capturing Topway TS10, ZLink (Android Auto / CarPlay),
- * Bluetooth AVRCP, and AutoNavi/CarPlay standard cluster navigation broadcasts.
+ * Dynamic BroadcastReceiver + Topway Settings.System reader capturing ZLink (Android Auto / CarPlay),
+ * Topway MainUI, Bluetooth AVRCP, and AutoNavi cluster navigation/media broadcasts.
  *
- * Crucial on Topway TS10 where ZLink broadcasts Android Auto / CarPlay Now Playing and
- * turn-by-turn navigation directly via custom intents rather than standard MediaSession/Notifications.
+ * Because ZLink on Topway TS10 renders Android Auto/CarPlay inside a native surface without posting
+ * standard Android notifications, we listen to ALL known ZLink/Topway broadcast channels, send ZLink's
+ * status/media handshake request, and also inspect Topway's shared Settings.System media/navi keys.
  */
 class TopwayProjectionReceiver : BroadcastReceiver() {
 
@@ -26,27 +28,129 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         private const val TAG = "TopwayProjectionRcv"
 
         val SUPPORTED_ACTIONS = listOf(
-            // ZLink (Android Auto / CarPlay)
+            // ZLink (Android Auto / CarPlay) official & TS10 ROM actions
             "com.zjinnova.zlink",
+            "com.zjinnova.zlink.action.OUT",
             "com.zjinnova.zlink.action.MEDIA_INFO",
             "com.zjinnova.zlink.action.NAVI_INFO",
             "com.zjinnova.zlink.media",
             "com.zjinnova.zlink.navi",
             "com.zjinnova.zlink.action.STATUS",
-            // Standard Android / AVRCP / Topway BT music metadata broadcasts
-            "com.android.music.metachanged",
-            "com.android.music.playstatechanged",
+            "com.zjinnova.android.action.MEDIA_INFO",
+            "com.zjinnova.android.action.NAVI_INFO",
+            // Topway TS10 MainUI / Car / BT bridges
+            "com.ts.mainui.ZLINK_MEDIA",
+            "com.ts.MainUI.ZLINK_NAVI",
+            "com.tw.car.media",
+            "com.tw.car.navi",
+            "com.tw.action.MEDIA_INFO",
+            "com.tw.action.NAVI_INFO",
+            "com.tw.service.action.MEDIA",
             "com.tw.bt.action.MEDIA_INFO",
             "com.tw.bt.music",
             "com.tw.music.info",
             "com.tw.media.info",
-            // Standard Chinese/Topway head-unit cluster navigation broadcast (used by ZLink AA/CarPlay)
+            // Standard Android / AVRCP / FYT / SYU head-unit broadcasts
+            "com.android.music.metachanged",
+            "com.android.music.playstatechanged",
+            "com.syu.music.playinfo",
+            "com.fyt.music",
+            // Standard cluster navigation guide protocol emitted by ZLink / AutoNavi
             "AUTONAVI_STANDARD_BROADCAST_SEND"
+        )
+
+        private val SYSTEM_MEDIA_TITLE_KEYS = listOf(
+            "zlink_media_title", "zlink_music_title", "tw_media_title",
+            "tw_bt_title", "tw_music_title", "music_title", "bt_music_title"
+        )
+        private val SYSTEM_MEDIA_ARTIST_KEYS = listOf(
+            "zlink_media_artist", "zlink_music_artist", "tw_media_artist",
+            "tw_bt_artist", "tw_music_artist", "music_artist", "bt_music_artist"
+        )
+        private val SYSTEM_NAVI_ROAD_KEYS = listOf(
+            "zlink_navi_road", "zlink_nav_street", "tw_navi_road", "navi_next_road"
+        )
+        private val SYSTEM_NAVI_DIST_KEYS = listOf(
+            "zlink_navi_dist", "zlink_nav_distance", "tw_navi_dist", "navi_seg_dis"
         )
 
         fun createIntentFilter(): IntentFilter {
             return IntentFilter().apply {
                 SUPPORTED_ACTIONS.forEach { addAction(it) }
+            }
+        }
+
+        /**
+         * Sends ZLink's handshake broadcast asking it to emit current media/navigation status
+         * to external Topway launchers/widgets.
+         */
+        fun requestZLinkHandshake(context: Context) {
+            try {
+                context.sendBroadcast(
+                    Intent("com.zjinnova.zlink").apply {
+                        putExtra("command", "REQ_SPEC_FUNC_CMD")
+                        putExtra("specFuncCode", 100)
+                    }
+                )
+                context.sendBroadcast(Intent("com.zjinnova.zlink.action.REQ_MEDIA_INFO"))
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * Reads Topway TS10 shared Settings.System keys (accessible without root/special permission)
+         * as a secondary channel when ZLink/Topway BT writes current track or navigation state there.
+         */
+        fun pollTopwaySystemSettings(context: Context) {
+            val cr = context.contentResolver
+            try {
+                val title = SYSTEM_MEDIA_TITLE_KEYS.firstNotNullOfOrNull { key ->
+                    Settings.System.getString(cr, key)?.trim()?.takeIf { it.isNotBlank() }
+                }
+                if (!title.isNullOrBlank()) {
+                    val artist = SYSTEM_MEDIA_ARTIST_KEYS.firstNotNullOfOrNull { key ->
+                        Settings.System.getString(cr, key)?.trim()?.takeIf { it.isNotBlank() }
+                    }.orEmpty()
+                    val current = ProjectionMediaBridge.notificationMedia.value
+                    if (current == null || current.title != title || current.artist != artist) {
+                        ProjectionMediaBridge.update(
+                            NotificationMediaSnapshot(
+                                packageName = "com.zjinnova.zlink",
+                                sourceLabel = "Android Auto / CarPlay",
+                                title = title,
+                                artist = artist.ifBlank { "Conexión móvil" },
+                                album = "",
+                                artwork = current?.takeIf { it.title == title }?.artwork,
+                                isPlaying = true,
+                                prevIntent = null,
+                                playPauseIntent = null,
+                                nextIntent = null
+                            )
+                        )
+                        ProjectionMediaBridge.updateDebug("Settings.System Media: $title - $artist")
+                    }
+                }
+
+                val navRoad = SYSTEM_NAVI_ROAD_KEYS.firstNotNullOfOrNull { key ->
+                    Settings.System.getString(cr, key)?.trim()?.takeIf { it.isNotBlank() }
+                }
+                if (!navRoad.isNullOrBlank()) {
+                    val navDist = SYSTEM_NAVI_DIST_KEYS.firstNotNullOfOrNull { key ->
+                        Settings.System.getString(cr, key)?.trim()?.takeIf { it.isNotBlank() }
+                    } ?: "Continúe"
+                    NavigationRepository.updateLiveNavigation(
+                        NavigationState(
+                            hasActiveRoute = true,
+                            sourceApp = "Android Auto / CarPlay (Broadcast)",
+                            distanceText = navDist,
+                            streetInstruction = navRoad,
+                            etaText = "--",
+                            destinationText = "En ruta",
+                            maneuver = ManeuverDirection.STRAIGHT
+                        )
+                    )
+                }
+            } catch (_: Throwable) {
             }
         }
     }
@@ -59,7 +163,7 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
             when {
                 action == "AUTONAVI_STANDARD_BROADCAST_SEND" -> handleAutoNaviClusterNav(extras)
                 action.contains("navi", ignoreCase = true) -> handleZLinkNav(extras)
-                action == "com.zjinnova.zlink" -> handleGenericZLinkPacket(extras)
+                action.startsWith("com.zjinnova.zlink") -> handleGenericZLinkPacket(action, extras)
                 else -> handleMediaBroadcast(action, extras)
             }
         } catch (e: Exception) {
@@ -67,24 +171,30 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun handleGenericZLinkPacket(extras: Bundle) {
+    private fun handleGenericZLinkPacket(action: String, extras: Bundle) {
         val command = extras.getString("command").orEmpty()
         val hasNavKeys = extras.containsKey("roadName") || extras.containsKey("NEXT_ROAD_NAME") ||
-            extras.containsKey("segRemainDis") || extras.containsKey("maneuver")
+            extras.containsKey("segRemainDis") || extras.containsKey("maneuver") ||
+            extras.containsKey("turnName") || extras.containsKey("curRoadName")
         val hasMediaKeys = extras.containsKey("title") || extras.containsKey("song") ||
-            extras.containsKey("songName") || extras.containsKey("track")
+            extras.containsKey("songName") || extras.containsKey("track") ||
+            extras.containsKey("mediaTitle") || extras.containsKey("musicTitle")
 
         if (hasNavKeys || command.contains("NAVI", ignoreCase = true)) {
             handleZLinkNav(extras)
         }
         if (hasMediaKeys || command.contains("MEDIA", ignoreCase = true) || command.contains("MUSIC", ignoreCase = true)) {
-            handleMediaBroadcast("com.zjinnova.zlink", extras)
+            handleMediaBroadcast(action, extras)
+        }
+        if (!hasNavKeys && !hasMediaKeys) {
+            val keys = extras.keySet().orEmpty().take(8).joinToString(",")
+            ProjectionMediaBridge.updateDebug("ZLink pkt ($action cmd=$command): [$keys]")
         }
     }
 
     private fun handleMediaBroadcast(action: String, extras: Bundle) {
-        val title = firstString(extras, "title", "song", "songName", "track", "musicName", "mediaTitle")
-        val artist = firstString(extras, "artist", "singer", "artistName", "mediaArtist")
+        val title = firstString(extras, "title", "song", "songName", "track", "musicName", "mediaTitle", "musicTitle", "name")
+        val artist = firstString(extras, "artist", "singer", "artistName", "mediaArtist", "musicArtist")
         val album = firstString(extras, "album", "albumName", "mediaAlbum").orEmpty()
 
         val playingRaw = when {
@@ -96,7 +206,6 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         }
 
         if (title.isNullOrBlank()) {
-            // Update play state on existing snapshot if only playstate changed
             val current = ProjectionMediaBridge.notificationMedia.value
             if (current != null && action.contains("playstate", ignoreCase = true)) {
                 ProjectionMediaBridge.update(current.copy(isPlaying = playingRaw))
@@ -129,7 +238,7 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
     }
 
     private fun handleZLinkNav(extras: Bundle) {
-        val street = firstString(extras, "roadName", "nextRoad", "NEXT_ROAD_NAME", "street", "instruction")
+        val street = firstString(extras, "roadName", "nextRoad", "NEXT_ROAD_NAME", "street", "instruction", "turnName", "curRoadName")
         val distInt = firstInt(extras, "segRemainDis", "SEG_REMAIN_DIS", "distance", "remainDis")
         val distStr = firstString(extras, "distanceText", "distStr")
         val remainSec = firstInt(extras, "routeRemainTime", "ROUTE_REMAIN_TIME", "remainTime", "etaSec")
@@ -158,7 +267,6 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
 
     private fun handleAutoNaviClusterNav(extras: Bundle) {
         val keyType = extras.getInt("KEY_TYPE", -1)
-        // 10001 = Active turn-by-turn guide info; 10019 = Guide state (2/9 = stopped)
         if (keyType == 10019) {
             val state = extras.getInt("EXTRA_STATE", -1)
             if (state == 2 || state == 9 || state == 12) {
@@ -201,12 +309,11 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
                 return BitmapFactory.decodeFile(path)
             }
             @Suppress("DEPRECATION")
-            val parcel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 extras.getParcelable("bitmap", Bitmap::class.java)
             } else {
                 extras.getParcelable("bitmap")
             }
-            parcel
         } catch (_: Exception) {
             null
         }

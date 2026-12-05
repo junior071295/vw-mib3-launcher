@@ -1,5 +1,7 @@
 package com.vw.mib3.launcher.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +25,7 @@ import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -35,10 +38,8 @@ import com.vw.mib3.launcher.ui.theme.VwColors
 import com.vw.mib3.launcher.viewmodel.DockTab
 
 /**
- * 72dp bottom dock with 5 flat rectangular buttons (0dp corner radius) distributed evenly:
- * "Inicio", "Clúster", "Móvil", "Servicios", "Ajustes".
- * - Inactive: dark background, thin red border (#E50914), outlined icon and text in red (#E50914).
- * - Active: graphite gray (#2A2A2A) fill with pure white (#FFFFFF) icon and text.
+ * 72dp bottom dock with 5 flat rectangular buttons (0dp corner radius) and smooth
+ * color transitions matching VW MIB3 / GTI OEM feel.
  */
 @Composable
 fun BottomDock(
@@ -53,7 +54,6 @@ fun BottomDock(
             .height(72.dp)
             .background(VwColors.DeepBlack.copy(alpha = 0.95f))
     ) {
-        // Top GTI red separator hairline
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -123,9 +123,21 @@ private fun DockItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val bgColor = if (selected) VwColors.GraphiteActive else VwColors.DockInactiveBg
-    val contentColor = if (selected) VwColors.PureWhite else VwColors.GtiRed
-    val borderColor = if (selected) VwColors.MetallicBorder else VwColors.GtiRed.copy(alpha = 0.65f)
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) VwColors.GraphiteActive else VwColors.DockInactiveBg,
+        animationSpec = tween(durationMillis = 200),
+        label = "dock_bg"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) VwColors.PureWhite else VwColors.GtiRed,
+        animationSpec = tween(durationMillis = 200),
+        label = "dock_content"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) VwColors.MetallicBorder else VwColors.GtiRed.copy(alpha = 0.65f),
+        animationSpec = tween(durationMillis = 200),
+        label = "dock_border"
+    )
 
     Box(
         modifier = modifier

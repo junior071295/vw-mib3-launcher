@@ -1,7 +1,12 @@
 package com.vw.mib3.launcher.ui.screens
 
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,12 +23,12 @@ import com.vw.mib3.launcher.ui.components.ExpandedNowPlayingView
 import com.vw.mib3.launcher.ui.components.NavigationCard
 import com.vw.mib3.launcher.ui.components.NowPlayingCard
 import com.vw.mib3.launcher.ui.components.VehicleCard
+import com.vw.mib3.launcher.ui.components.rememberSharedMotionPlayer
 
 /**
  * Main VW MIB3 Home Screen:
- * - Standard mode: 55% Vehicle Card + 45% Stacked Navigation & Now Playing Cards.
- * - Expanded Now Playing mode (triggered by tapping the album cover): occupies the central area
- *   smoothly while ALWAYS keeping the 36dp TopStatusBar and 72dp BottomDock visible and interactive.
+ * Hoists a single shared ExoPlayer instance so tapping the album cover smoothly animates
+ * between Home and Expanded Now Playing with ZERO pause or video reload.
  */
 @Composable
 fun HomeScreen(
@@ -45,15 +50,24 @@ fun HomeScreen(
     onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Crossfade(
+    // Hoisted single ExoPlayer for the active animated cover: never pauses/reloads on expand!
+    val sharedMotionPlayer = rememberSharedMotionPlayer(nowPlaying.animatedArtworkPath)
+
+    AnimatedContent(
         targetState = isNowPlayingExpanded,
-        animationSpec = tween(durationMillis = 220),
-        label = "home_now_playing_expand",
+        transitionSpec = {
+            (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240)))
+                .togetherWith(
+                    fadeOut(tween(170)) + scaleOut(targetScale = 0.98f, animationSpec = tween(170))
+                )
+        },
+        label = "home_expand_transition",
         modifier = modifier.fillMaxSize()
     ) { expanded ->
         if (expanded) {
             ExpandedNowPlayingView(
                 nowPlaying = nowPlaying,
+                sharedMotionPlayer = sharedMotionPlayer,
                 spatialDspEnabled = spatialDspEnabled,
                 onCollapse = onToggleNowPlayingExpanded,
                 onToggleSpatialDsp = onToggleSpatialDsp,
@@ -69,7 +83,6 @@ fun HomeScreen(
                     .padding(horizontal = 18.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // Left 55%: Live Vehicle Telemetry & Studio Red VW Gol Sedan
                 VehicleCard(
                     telemetry = telemetry,
                     modifier = Modifier
@@ -77,7 +90,6 @@ fun HomeScreen(
                         .fillMaxHeight()
                 )
 
-                // Right 45%: Stacked Live Navigation (Top) + Now Playing (Bottom)
                 Column(
                     modifier = Modifier
                         .weight(0.45f)
@@ -98,6 +110,7 @@ fun HomeScreen(
 
                     NowPlayingCard(
                         nowPlaying = nowPlaying,
+                        sharedMotionPlayer = sharedMotionPlayer,
                         notificationAccessGranted = notificationAccessGranted,
                         onArtworkClick = onToggleNowPlayingExpanded,
                         onPrevious = onPreviousTrack,

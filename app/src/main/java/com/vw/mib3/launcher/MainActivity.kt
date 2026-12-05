@@ -12,6 +12,13 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -280,66 +287,82 @@ private fun VwMib3LauncherRoot(
             )
 
             Box(modifier = Modifier.weight(1f)) {
-                when (activeTab) {
-                    DockTab.INICIO -> HomeScreen(
-                        telemetry = telemetry,
-                        navigation = navigation,
-                        nowPlaying = nowPlaying,
-                        isNowPlayingExpanded = isNowPlayingExpanded,
-                        spatialDspEnabled = settings.spatialDspEnabled,
-                        notificationAccessGranted = notificationAccessGranted,
-                        onToggleNowPlayingExpanded = viewModel::toggleNowPlayingExpanded,
-                        onToggleSpatialDsp = viewModel::toggleSpatialDsp,
-                        onPreviousTrack = viewModel::onPreviousTrack,
-                        onPlayPause = viewModel::onPlayPause,
-                        onNextTrack = viewModel::onNextTrack,
-                        onSeekTo = viewModel::onSeekTo,
-                        onOpenZLink = onLaunchZLink,
-                        onOpenGoogleMaps = onLaunchGoogleMaps,
-                        onOpenWaze = onLaunchWaze,
-                        onOpenNotificationSettings = onOpenNotificationSettings
-                    )
+                AnimatedContent(
+                    targetState = activeTab,
+                    transitionSpec = {
+                        val movingRight = targetState.ordinal > initialState.ordinal
+                        val offsetSign = if (movingRight) 1 else -1
+                        (slideInHorizontally(
+                            animationSpec = tween(260),
+                            initialOffsetX = { fullWidth -> offsetSign * (fullWidth / 8) }
+                        ) + fadeIn(tween(240))) togetherWith (slideOutHorizontally(
+                            animationSpec = tween(200),
+                            targetOffsetX = { fullWidth -> -offsetSign * (fullWidth / 10) }
+                        ) + fadeOut(tween(180)))
+                    },
+                    label = "mib3_tab_transition"
+                ) { currentTab ->
+                    when (currentTab) {
+                        DockTab.INICIO -> HomeScreen(
+                            telemetry = telemetry,
+                            navigation = navigation,
+                            nowPlaying = nowPlaying,
+                            isNowPlayingExpanded = isNowPlayingExpanded,
+                            spatialDspEnabled = settings.spatialDspEnabled,
+                            notificationAccessGranted = notificationAccessGranted,
+                            onToggleNowPlayingExpanded = viewModel::toggleNowPlayingExpanded,
+                            onToggleSpatialDsp = viewModel::toggleSpatialDsp,
+                            onPreviousTrack = viewModel::onPreviousTrack,
+                            onPlayPause = viewModel::onPlayPause,
+                            onNextTrack = viewModel::onNextTrack,
+                            onSeekTo = viewModel::onSeekTo,
+                            onOpenZLink = onLaunchZLink,
+                            onOpenGoogleMaps = onLaunchGoogleMaps,
+                            onOpenWaze = onLaunchWaze,
+                            onOpenNotificationSettings = onOpenNotificationSettings
+                        )
 
-                    DockTab.CLUSTER -> ClusterScreen(
-                        telemetry = telemetry,
-                        onResetTrip = viewModel::resetTripOdometer
-                    )
+                        DockTab.CLUSTER -> ClusterScreen(
+                            telemetry = telemetry,
+                            onResetTrip = viewModel::resetTripOdometer
+                        )
 
-                    DockTab.SERVICIOS -> ServicesScreen(
-                        telemetry = telemetry,
-                        serverUrl = settings.serverBaseUrl,
-                        records = records,
-                        feedbackMessage = serviceFeedback,
-                        onLogMaintenance = viewModel::logMaintenance,
-                        onRetrySync = viewModel::retryPendingMaintenanceSync,
-                        onDeleteRecord = viewModel::deleteMaintenanceRecord
-                    )
+                        DockTab.SERVICIOS -> ServicesScreen(
+                            telemetry = telemetry,
+                            serverUrl = settings.serverBaseUrl,
+                            records = records,
+                            feedbackMessage = serviceFeedback,
+                            onLogMaintenance = viewModel::logMaintenance,
+                            onRetrySync = viewModel::retryPendingMaintenanceSync,
+                            onDeleteRecord = viewModel::deleteMaintenanceRecord
+                        )
 
-                    DockTab.AJUSTES -> SettingsScreen(
-                        settings = settings,
-                        telemetry = telemetry,
-                        artworkCacheSummary = artworkCacheSummary,
-                        updateStatus = updateStatus,
-                        canDebugSummary = canDebugSummary,
-                        mediaDebugSummary = mediaDebugSummary,
-                        bridgeDebugSummary = bridgeDebugSummary,
-                        notificationAccessGranted = notificationAccessGranted,
-                        audioPermissionGranted = audioPermissionGranted,
-                        onSaveServerUrl = viewModel::updateServerBaseUrl,
-                        onSaveBaseOdometer = viewModel::updateBaseOdometerKm,
-                        onSaveGitHubRepo = viewModel::updateGitHubRepo,
-                        onCheckUpdates = viewModel::checkForUpdates,
-                        onDownloadAndInstall = viewModel::downloadAndInstallRelease,
-                        onLaunchReadyInstaller = viewModel::launchReadyInstaller,
-                        onToggleInvertTurnSignals = viewModel::setInvertTurnSignals,
-                        onToggleSimulator = viewModel::setSimulatorEnabled,
-                        onUpdateSimulator = viewModel::updateSimulatorTelemetry,
-                        onOpenFactoryCanSettings = onOpenFactoryCanSettings,
-                        onOpenAndroidSettings = onOpenAndroidSettings,
-                        onOpenNotificationSettings = onOpenNotificationSettings,
-                        onRequestAudioPermission = onRequestAudioPermission,
-                        onTriggerWifiArtworkSync = { viewModel.triggerWifiArtworkSync(retryUnavailable = true) }
-                    )
+                        DockTab.AJUSTES -> SettingsScreen(
+                            settings = settings,
+                            telemetry = telemetry,
+                            artworkCacheSummary = artworkCacheSummary,
+                            updateStatus = updateStatus,
+                            canDebugSummary = canDebugSummary,
+                            mediaDebugSummary = mediaDebugSummary,
+                            bridgeDebugSummary = bridgeDebugSummary,
+                            notificationAccessGranted = notificationAccessGranted,
+                            audioPermissionGranted = audioPermissionGranted,
+                            onSaveServerUrl = viewModel::updateServerBaseUrl,
+                            onSaveBaseOdometer = viewModel::updateBaseOdometerKm,
+                            onSaveGitHubRepo = viewModel::updateGitHubRepo,
+                            onCheckUpdates = viewModel::checkForUpdates,
+                            onDownloadAndInstall = viewModel::downloadAndInstallRelease,
+                            onLaunchReadyInstaller = viewModel::launchReadyInstaller,
+                            onToggleInvertTurnSignals = viewModel::setInvertTurnSignals,
+                            onToggleSimulator = viewModel::setSimulatorEnabled,
+                            onUpdateSimulator = viewModel::updateSimulatorTelemetry,
+                            onOpenFactoryCanSettings = onOpenFactoryCanSettings,
+                            onOpenAndroidSettings = onOpenAndroidSettings,
+                            onOpenNotificationSettings = onOpenNotificationSettings,
+                            onRequestAudioPermission = onRequestAudioPermission,
+                            onTriggerWifiArtworkSync = { viewModel.triggerWifiArtworkSync(retryUnavailable = true) }
+                        )
+                    }
                 }
             }
 

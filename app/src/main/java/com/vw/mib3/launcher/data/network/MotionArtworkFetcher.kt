@@ -282,6 +282,9 @@ class MotionArtworkFetcher(private val context: Context) {
             .header("Accept-Language", "es-MX,es;q=0.9,en;q=0.8")
             .build()
         return okHttpClient.newCall(request).execute().use { resp ->
+            if (resp.code >= 500) {
+                throw java.io.IOException("Server HTTP ${resp.code}")
+            }
             if (!resp.isSuccessful) null else resp.body?.string()
         }
     }
