@@ -1,0 +1,296 @@
+package com.vw.mib3.launcher
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vw.mib3.launcher.data.navigation.NavigationNotificationListenerService
+import com.vw.mib3.launcher.ui.components.AudioReactiveGlow
+import com.vw.mib3.launcher.ui.components.BottomDock
+import com.vw.mib3.launcher.ui.components.DotGridBackground
+import com.vw.mib3.launcher.ui.components.TopStatusBar
+import com.vw.mib3.launcher.ui.screens.ClusterScreen
+import com.vw.mib3.launcher.ui.screens.HomeScreen
+import com.vw.mib3.launcher.ui.screens.ServicesScreen
+import com.vw.mib3.launcher.ui.screens.SettingsScreen
+import com.vw.mib3.launcher.ui.theme.VwMib3Theme
+import com.vw.mib3.launcher.viewmodel.DockTab
+import com.vw.mib3.launcher.viewmodel.LauncherViewModel
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: LauncherViewModel by viewModels()
+
+    private val notificationAccessGranted = mutableStateOf(false)
+    private val audioPermissionGranted = mutableStateOf(false)
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        audioPermissionGranted.value = granted
+        if (granted) {
+            viewModel.onResumeLifecycle()
+            Toast.makeText(this, "Visualizador de audio activado", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Permiso denegado: usando animación de respiración GTI",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        configureImmersiveAutomotiveWindow()
+        refreshPermissionStates()
+
+        // Home Launcher back behavior: return to Inicio tab instead of exiting launcher
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (viewModel.activeTab.value != DockTab.INICIO) {
+                        viewModel.selectTab(DockTab.INICIO)
+                    }
+                }
+            }
+        )
+
+        setContent {
+            VwMib3Theme {
+                VwMib3LauncherRoot(
+                    viewModel = viewModel,
+                    notificationAccessGranted = notificationAccessGranted.value,
+                    audioPermissionGranted = audioPermissionGranted.value,
+                    onLaunchZLink = ::launchZLinkApp,
+                    onOpenFactoryCanSettings = ::openFactoryTopwayCanSettings,
+                    onOpenAndroidSettings = ::openAndroidSettings,
+                    onOpenNotificationSettings = ::openNotificationListenerSettings,
+                    onRequestAudioPermission = ::requestAudioVisualizerPermission
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        configureImmersiveAutomotiveWindow()
+        refreshPermissionStates()
+        viewModel.onResumeLifecycle()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        viewModel.onPauseLifecycle()
+    }
+
+    private fun refreshPermissionStates() {
+        notificationAccessGranted.value =
+            NavigationNotificationListenerService.isPermissionGranted(this)
+        audioPermissionGranted.value = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun configureImmersiveAutomotiveWindow() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun launchZLinkApp() {
+        val launchIntent = packageManager.getLaunchIntentForPackage(ZLINK_PACKAGE)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                startActivity(launchIntent)
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    "No se pudo abrir ZLink (${e.localizedMessage})",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "ZLink (CarPlay / Android Auto) no está instalado en este dispositivo",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun openFactoryTopwayCanSettings() {
+        val intent = Intent().apply {
+            component = ComponentName("com.tw.car", "com.tw.car.VWActivitySeting")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            val fallback = packageManager.getLaunchIntentForPackage("com.tw.car")
+            if (fallback != null) {
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(fallback)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Ajustes CAN de fábrica (com.tw.car/.VWActivitySeting) no disponibles en este dispositivo",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun openAndroidSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudieron abrir los ajustes de Android", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openNotificationListenerSettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
+            Toast.makeText(
+                this,
+                "Abre Ajustes > Aplicaciones > Acceso a notificaciones manualmente",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun requestAudioVisualizerPermission() {
+        if (audioPermissionGranted.value) {
+            Toast.makeText(this, "El visualizador de audio ya tiene permiso", Toast.LENGTH_SHORT).show()
+        } else {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    companion object {
+        private const val ZLINK_PACKAGE = "com.zjinnova.zlink"
+    }
+}
+
+@Composable
+private fun VwMib3LauncherRoot(
+    viewModel: LauncherViewModel,
+    notificationAccessGranted: Boolean,
+    audioPermissionGranted: Boolean,
+    onLaunchZLink: () -> Unit,
+    onOpenFactoryCanSettings: () -> Unit,
+    onOpenAndroidSettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onRequestAudioPermission: () -> Unit
+) {
+    val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
+    val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
+    val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
+    val audioState by viewModel.audioState.collectAsStateWithLifecycle()
+    val navigation by viewModel.navigationState.collectAsStateWithLifecycle()
+    val systemStatus by viewModel.systemStatus.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val records by viewModel.maintenanceRecords.collectAsStateWithLifecycle()
+    val serviceFeedback by viewModel.serviceFeedback.collectAsStateWithLifecycle()
+    val artworkCacheSummary by viewModel.artworkCacheSummary.collectAsStateWithLifecycle()
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Layer 1: Deep black (#080808) + subtle dark dot-grid (#1A1A1A)
+        DotGridBackground(modifier = Modifier.fillMaxSize())
+
+        // Layer 2: Bottom crimson (#D50000) audio-reactive / breathing glow
+        AudioReactiveGlow(
+            audioState = audioState,
+            isMusicPlaying = nowPlaying.isPlaying,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Layer 3: Main Automotive Layout (36dp Top Status Bar + Content + 72dp Bottom Dock)
+        Column(modifier = Modifier.fillMaxSize()) {
+            TopStatusBar(
+                telemetry = telemetry,
+                systemStatus = systemStatus
+            )
+
+            Box(modifier = Modifier.weight(1f)) {
+                when (activeTab) {
+                    DockTab.INICIO -> HomeScreen(
+                        telemetry = telemetry,
+                        navigation = navigation,
+                        nowPlaying = nowPlaying,
+                        onPreviousTrack = viewModel::onPreviousTrack,
+                        onPlayPause = viewModel::onPlayPause,
+                        onNextTrack = viewModel::onNextTrack
+                    )
+
+                    DockTab.CLUSTER -> ClusterScreen(
+                        telemetry = telemetry
+                    )
+
+                    DockTab.SERVICIOS -> ServicesScreen(
+                        telemetry = telemetry,
+                        serverUrl = settings.serverBaseUrl,
+                        records = records,
+                        feedbackMessage = serviceFeedback,
+                        onLogMaintenance = viewModel::logMaintenance,
+                        onRetrySync = viewModel::retryPendingMaintenanceSync,
+                        onDeleteRecord = viewModel::deleteMaintenanceRecord
+                    )
+
+                    DockTab.AJUSTES -> SettingsScreen(
+                        settings = settings,
+                        telemetry = telemetry,
+                        artworkCacheSummary = artworkCacheSummary,
+                        notificationAccessGranted = notificationAccessGranted,
+                        audioPermissionGranted = audioPermissionGranted,
+                        onSaveServerUrl = viewModel::updateServerBaseUrl,
+                        onSaveBaseOdometer = viewModel::updateBaseOdometerKm,
+                        onToggleSimulator = viewModel::setSimulatorEnabled,
+                        onUpdateSimulator = viewModel::updateSimulatorTelemetry,
+                        onOpenFactoryCanSettings = onOpenFactoryCanSettings,
+                        onOpenAndroidSettings = onOpenAndroidSettings,
+                        onOpenNotificationSettings = onOpenNotificationSettings,
+                        onRequestAudioPermission = onRequestAudioPermission,
+                        onTriggerWifiArtworkSync = { viewModel.triggerWifiArtworkSync(retryUnavailable = true) }
+                    )
+                }
+            }
+
+            BottomDock(
+                activeTab = activeTab,
+                onSelectTab = viewModel::selectTab,
+                onLaunchMobile = onLaunchZLink
+            )
+        }
+    }
+}

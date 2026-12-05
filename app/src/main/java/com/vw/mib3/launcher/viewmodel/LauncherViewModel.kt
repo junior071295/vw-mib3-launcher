@@ -1,0 +1,245 @@
+package com.vw.mib3.launcher.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.vw.mib3.launcher.VwLauncherApp
+import com.vw.mib3.launcher.data.can.CarTelemetryState
+import com.vw.mib3.launcher.data.db.MaintenanceRecordEntity
+import com.vw.mib3.launcher.data.db.MaintenanceSyncStatus
+import com.vw.mib3.launcher.data.db.TrackCacheEntity
+import com.vw.mib3.launcher.data.db.TrackCacheStatus
+import com.vw.mib3.launcher.data.media.AudioReactiveState
+import com.vw.mib3.launcher.data.media.NowPlayingState
+import com.vw.mib3.launcher.data.navigation.NavigationRepository
+import com.vw.mib3.launcher.data.navigation.NavigationState
+import com.vw.mib3.launcher.data.network.MaintenanceApiFactory
+import com.vw.mib3.launcher.data.network.MaintenancePayload
+import com.vw.mib3.launcher.data.prefs.LauncherSettings
+import com.vw.mib3.launcher.data.system.SystemStatusState
+import com.vw.mib3.launcher.data.worker.MotionArtworkWorker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+enum class DockTab {
+    INICIO,
+    CLUSTER,
+    SERVICIOS,
+    AJUSTES
+}
+
+data class ArtworkCacheSummary(
+    val cachedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val unavailableCount: Int = 0
+)
+
+class LauncherViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as VwLauncherApp
+    private val preferences = app.preferences
+    private val canRepository = app.canRepository
+    private val mediaRepository = app.mediaRepository
+    private val visualizerManager = app.visualizerManager
+    private val systemStatusRepository = app.systemStatusRepository
+    private val maintenanceDao = app.database.maintenanceRecordDao()
+    private val trackCacheDao = app.database.trackCacheDao()
+
+    private val _activeTab = MutableStateFlow(DockTab.INICIO)
+    val activeTab: StateFlow<DockTab> = _activeTab.asStateFlow()
+
+    val telemetry: StateFlow<CarTelemetryState> = canRepository.telemetry
+    val nowPlaying: StateFlow<NowPlayingState> = mediaRepository.nowPlaying
+    val audioState: StateFlow<AudioReactiveState> = visualizerManager.audioState
+    val navigationState: StateFlow<NavigationState> = NavigationRepository.navigationState
+    val systemStatus: StateFlow<SystemStatusState> = systemStatusRepository.status
+
+    val settings: StateFlow<LauncherSettings> = preferences.settingsFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = LauncherSettings()
+        )
+
+    val maintenanceRecords: StateFlow<List<MaintenanceRecordEntity>> = maintenanceDao.observeAll()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
+    val artworkCacheSummary: StateFlow<ArtworkCacheSummary> = trackCacheDao.observeAll()
+        .map { list ->
+            ArtworkCacheSummary(
+                cachedCount = list.count { it.status == TrackCacheStatus.CACHED },
+                pendingCount = list.count { it.status == TrackCacheStatus.PENDING },
+                unavailableCount = list.count { it.status == TrackCacheStatus.UNAVAILABLE }
+            )
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = ArtworkCacheSummary()
+        )
+
+    private val _serviceFeedback = MutableStateFlow<String?>(null)
+    val serviceFeedback: StateFlow<String?> = _serviceFeedback.asStateFlow()
+
+    fun selectTab(tab: DockTab) {
+        _activeTab.value = tab
+    }
+
+    // Media Controls
+    fun onPlayPause() = mediaRepository.togglePlayPause()
+    fun onNextTrack() = mediaRepository.skipToNext()
+    fun onPreviousTrack() = mediaRepository.skipToPrevious()
+
+    // Maintenance Logging (Room + HTTP POST to configurable LAN server)
+    fun logMaintenance(serviceType: String, notes: String = "") {
+        val currentOdo = telemetry.value.totalMileageKm.toInt()
+        val now = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            val insertedId = maintenanceDao.insert(
+                MaintenanceRecordEntity(
+                    serviceType = serviceType,
+                    odometerKm = currentOdo,
+                    timestamp = now,
+                    notes = notes.trim(),
+                    syncStatus = MaintenanceSyncStatus.PENDING
+                )
+            )
+            _serviceFeedback.value = "Guardado: $serviceType @ $currentOdo km. Enviando al servidor..."
+            val synced = postRecordToServer(
+                id = insertedId,
+                serviceType = serviceType,
+                odometerKm = currentOdo,
+                timestampMs = now,
+                notes = notes.trim()
+            )
+            _serviceFeedback.value = if (synced) {
+                "$serviceType registrado y sincronizado con el servidor."
+            } else {
+                "$serviceType guardado localmente (pendiente de servidor)."
+            }
+        }
+    }
+
+    fun retryPendingMaintenanceSync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val unsynced = maintenanceDao.getUnsynced()
+            if (unsynced.isEmpty()) {
+                _serviceFeedback.value = "Todos los registros ya están sincronizados."
+                return@launch
+            }
+            var syncedCount = 0
+            for (record in unsynced) {
+                val ok = postRecordToServer(
+                    id = record.id,
+                    serviceType = record.serviceType,
+                    odometerKm = record.odometerKm,
+                    timestampMs = record.timestamp,
+                    notes = record.notes
+                )
+                if (ok) syncedCount++
+            }
+            _serviceFeedback.value = "Sincronizados $syncedCount de ${unsynced.size} registros."
+        }
+    }
+
+    fun deleteMaintenanceRecord(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            maintenanceDao.deleteById(id)
+        }
+    }
+
+    fun clearServiceFeedback() {
+        _serviceFeedback.value = null
+    }
+
+    private suspend fun postRecordToServer(
+        id: Long,
+        serviceType: String,
+        odometerKm: Int,
+        timestampMs: Long,
+        notes: String
+    ): Boolean {
+        val serverUrl = settings.value.serverBaseUrl
+        return try {
+            val api = MaintenanceApiFactory.create(serverUrl)
+            val response = api.postMaintenance(
+                MaintenancePayload(
+                    serviceType = serviceType,
+                    odometerKm = odometerKm,
+                    timestampMs = timestampMs,
+                    notes = notes
+                )
+            )
+            if (response.isSuccessful) {
+                maintenanceDao.updateSyncStatus(id, MaintenanceSyncStatus.SYNCED)
+                true
+            } else {
+                maintenanceDao.updateSyncStatus(id, MaintenanceSyncStatus.FAILED)
+                false
+            }
+        } catch (_: Exception) {
+            maintenanceDao.updateSyncStatus(id, MaintenanceSyncStatus.FAILED)
+            false
+        }
+    }
+
+    // Settings & Preferences
+    fun updateServerBaseUrl(url: String) {
+        viewModelScope.launch {
+            preferences.setServerBaseUrl(url)
+        }
+    }
+
+    fun updateBaseOdometerKm(km: Double) {
+        viewModelScope.launch {
+            preferences.setBaseOdometerKm(km)
+        }
+    }
+
+    fun setSimulatorEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setSimulatorEnabled(enabled)
+        }
+    }
+
+    fun updateSimulatorTelemetry(transform: (CarTelemetryState) -> CarTelemetryState) {
+        canRepository.updateSimulatorState(transform)
+    }
+
+    fun triggerWifiArtworkSync(retryUnavailable: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (retryUnavailable) {
+                trackCacheDao.resetUnavailableToPending()
+            }
+            MotionArtworkWorker.enqueueWifiOnlySync(app)
+        }
+    }
+
+    fun onResumeLifecycle() {
+        canRepository.bind()
+        mediaRepository.start()
+        mediaRepository.refreshActiveSessions()
+        visualizerManager.start()
+    }
+
+    fun onPauseLifecycle() {
+        visualizerManager.release()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        visualizerManager.release()
+        mediaRepository.stop()
+        canRepository.unbind()
+    }
+}
