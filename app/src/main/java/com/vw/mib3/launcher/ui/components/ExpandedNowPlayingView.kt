@@ -503,30 +503,6 @@ fun ExpandedNowPlayingView(
                         }
                     } else {
                         // -------- BT / ZLINK / MEDIA EXPANDED VIEW --------
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(VwColors.DeepBlack.copy(alpha = 0.85f))
-                                .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Smartphone,
-                                contentDescription = null,
-                                tint = VwColors.GtiRed,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = nowPlaying.sourceLabel.uppercase(),
-                                color = VwColors.PureWhite,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.0.sp
-                            )
-                        }
-
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(6.dp)

@@ -120,6 +120,22 @@ class MainActivity : ComponentActivity() {
         viewModel.selectTab(DockTab.INICIO)
     }
 
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN && viewModel.radioState.value.isRadioAudioActive) {
+            when (event.keyCode) {
+                android.view.KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    viewModel.onRadioNextPreset()
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    viewModel.onRadioPreviousPreset()
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onResume() {
         super.onResume()
         configureImmersiveAutomotiveWindow()

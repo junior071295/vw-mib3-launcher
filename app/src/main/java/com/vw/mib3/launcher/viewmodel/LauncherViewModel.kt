@@ -186,6 +186,8 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     fun onRadioTuneFraction(fraction: Float) = radioRepository.tuneByFraction(fraction)
     fun onRadioSelectPreset(slot: Int) = radioRepository.selectPreset(slot)
     fun onRadioSavePreset(slot: Int) = radioRepository.saveCurrentToPreset(slot)
+    fun onRadioNextPreset() = radioRepository.selectNextPreset()
+    fun onRadioPreviousPreset() = radioRepository.selectPreviousPreset()
 
     fun toggleSpatialDsp() {
         val next = !settings.value.spatialDspEnabled
