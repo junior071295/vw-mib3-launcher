@@ -74,7 +74,7 @@ class TwUtilBridge(private val tag: String) {
     var lastError: String? = null
         private set
 
-    fun open(channels: ShortArray, baudOrFlag: Int? = null): Boolean {
+    fun open(channels: ShortArray, baudOrFlag: Int? = null, moduleId: Int? = null): Boolean {
         if (isOpened) return true
         if (!isAvailable()) {
             lastError = "TWUtil no presente en ROM"
@@ -82,7 +82,15 @@ class TwUtilBridge(private val tag: String) {
         }
         val cls = cachedClass ?: return false
         return try {
-            val inst = cls.getDeclaredConstructor().newInstance()
+            val inst = if (moduleId != null) {
+                runCatching {
+                    cls.getDeclaredConstructor(Int::class.javaPrimitiveType).newInstance(moduleId)
+                }.getOrElse {
+                    cls.getDeclaredConstructor().newInstance()
+                }
+            } else {
+                cls.getDeclaredConstructor().newInstance()
+            }
             openShortsMethod = cls.getMethod("open", ShortArray::class.java)
             openShortsIntMethod = runCatching {
                 cls.getMethod("open", ShortArray::class.java, Int::class.javaPrimitiveType)
@@ -127,16 +135,16 @@ class TwUtilBridge(private val tag: String) {
                 startMethod?.invoke(inst)
                 isOpened = true
                 lastError = null
-                Log.i(tag, "TWUtil opened & started successfully (channels=${channels.size})")
+                Log.i(tag, "TWUtil(mod=$moduleId) opened & started (channels=${channels.size}, baud=$baudOrFlag)")
                 true
             } else {
-                lastError = "TWUtil.open() rc=$rc"
-                Log.w(tag, "TWUtil.open() returned non-zero: $rc")
+                lastError = "TWUtil(mod=$moduleId).open() rc=$rc"
+                Log.w(tag, "TWUtil(mod=$moduleId).open() returned non-zero: $rc")
                 false
             }
         } catch (t: Throwable) {
             lastError = t.cause?.message ?: t.message ?: t.javaClass.simpleName
-            Log.w(tag, "Unable to open TWUtil: $lastError")
+            Log.w(tag, "Unable to open TWUtil(mod=$moduleId): $lastError")
             false
         }
     }

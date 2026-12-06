@@ -87,12 +87,15 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         }
 
         /**
-         * Requests live media & Bluetooth ID3 state from BOTH ZLink and Topway `com.tw.bt`
-         * (`com.unisound.intent.action.GET_BT_INFO`, verified in `com.tw.bt.apk`).
+         * Requests live media & Bluetooth ID3 state from BOTH Topway `com.tw.bt` and ZLink:
+         * - Sending `com.unisound.intent.action.GET_ID3_INFO` sets `BroadcastManager.oz = true`
+         *   inside `com.tw.bt` (verified in `Lb/b/a/b/b/a/a;.onReceive`) and IMMEDIATELY unlocks
+         *   live `SEND_ID3_INFO` broadcasts for both Bluetooth Audio AND ZLink / Android Auto!
          */
         fun requestZLinkHandshake(context: Context) {
             try {
-                // Ask Topway com.tw.bt to re-emit SEND_ID3_INFO + BT connection status immediately
+                // CRITICAL: unlocks oz=true in com.tw.bt so it emits SEND_ID3_INFO on every track!
+                context.sendBroadcast(Intent("com.unisound.intent.action.GET_ID3_INFO"))
                 context.sendBroadcast(Intent("com.unisound.intent.action.GET_BT_INFO"))
                 context.sendBroadcast(
                     Intent("com.zjinnova.zlink").apply {

@@ -56,10 +56,15 @@ class MediaSessionRepository(
     companion object {
         private const val TAG = "MediaSessionRepository"
         private const val BT_TW_HANDLER_NAME = "VwMib3BtId3"
+        private const val BT_TW_MODULE_ID = 8
+        private const val BT_TW_BAUD = 0x1c200 // 115200 — verified in com.tw.bt b.b.a.b.b.b.d.open()
         private const val BT_MSG_RETURN_MS = 0x0047
         private const val BT_MSG_RETURN_ID3 = 0xff03
+        private const val MSG_SYS_MEDIA_TITLE = 0x9f00
+        private const val MSG_AUDIO_SOURCE_SWITCH = 0x9e11
         private val BT_TW_CHANNELS = shortArrayOf(
-            0x010b, 0x0301, 0x0510, 0x9e08.toShort()
+            0x010b, 0x0112, 0x0201, 0x0203, 0x0301, 0x0510,
+            0x9e08.toShort(), 0x9e1d.toShort(), 0x9f00.toShort()
         )
     }
 
@@ -133,6 +138,35 @@ class MediaSessionRepository(
     private val btTwHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
             when (msg.what) {
+                MSG_SYS_MEDIA_TITLE -> {
+                    // System-wide Topway title bus (verified in com.tw.bt & com.tw.carinfoservice):
+                    // arg1 == 8 (Bluetooth Music) or 3 (Local Music), arg2 == 1/0 playState, obj == String title
+                    if (msg.arg1 != 8 && msg.arg1 != 3) return
+                    val title = (msg.obj as? String)?.trim().orEmpty()
+                    if (title.isBlank()) return
+                    val isPlaying = msg.arg2 != 0
+                    val cur = ProjectionMediaBridge.notificationMedia.value
+                    val sameTitle = cur != null && cur.title == title
+                    val sourceLabel = if (msg.arg1 == 8) "Bluetooth Audio" else "Música Local"
+                    ProjectionMediaBridge.update(
+                        NotificationMediaSnapshot(
+                            packageName = if (msg.arg1 == 8) "com.tw.bt" else "com.tw.music",
+                            sourceLabel = sourceLabel,
+                            title = title,
+                            artist = if (sameTitle && !cur?.artist.isNullOrBlank()) cur!!.artist else sourceLabel,
+                            album = if (sameTitle) cur?.album.orEmpty() else "",
+                            artwork = if (sameTitle) cur?.artwork else null,
+                            isPlaying = isPlaying,
+                            prevIntent = null,
+                            playPauseIntent = null,
+                            nextIntent = null,
+                            positionMs = if (sameTitle) cur?.positionMs ?: 0L else 0L,
+                            durationMs = if (sameTitle) cur?.durationMs ?: 0L else 0L
+                        )
+                    )
+                    ProjectionMediaBridge.updateDebug("TWUtil 0x9f00(src=${msg.arg1},play=$isPlaying): $title")
+                }
+
                 BT_MSG_RETURN_ID3 -> {
                     val pair = TwUtilBridge.extractTwObjectFields(msg.obj) ?: return
                     val title = pair.first?.toString()?.trim().orEmpty()
@@ -159,7 +193,7 @@ class MediaSessionRepository(
                             durationMs = if (sameTrack) cur?.durationMs ?: 0L else 0L
                         )
                     )
-                    ProjectionMediaBridge.updateDebug("TWUtil BT ID3: $title - $artist")
+                    ProjectionMediaBridge.updateDebug("TWUtil(8) ID3: $title - $artist")
                 }
 
                 BT_MSG_RETURN_MS -> {
@@ -221,7 +255,7 @@ class MediaSessionRepository(
 
     fun start() {
         registerProjectionReceiver()
-        if (!btTwUtil.isOpened && btTwUtil.open(BT_TW_CHANNELS)) {
+        if (!btTwUtil.isOpened && btTwUtil.open(BT_TW_CHANNELS, baudOrFlag = BT_TW_BAUD, moduleId = BT_TW_MODULE_ID)) {
             btTwUtil.addHandler(BT_TW_HANDLER_NAME, btTwHandler)
         }
         TopwayProjectionReceiver.requestZLinkHandshake(context)
@@ -271,18 +305,26 @@ class MediaSessionRepository(
         detachController()
     }
 
-    /** Switches Topway hardware audio back to Bluetooth Music & requests latest ID3 track info. */
+    /** Switches Topway hardware audio back to Bluetooth Music (`0x9e11, 0xc0, 0x08`) & unlocks ID3. */
     fun activateBluetoothAudio() {
+        if (btTwUtil.isOpened) {
+            btTwUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x08)
+        }
         commandRepository.btOpenMusic()
-        commandRepository.btPlayPause()
         TopwayProjectionReceiver.requestZLinkHandshake(context)
     }
 
     private fun startTopwaySystemSettingsPoller() {
         systemSettingsPollJob?.cancel()
         systemSettingsPollJob = scope.launch {
+            var tick = 0
             while (isActive) {
                 TopwayProjectionReceiver.pollTopwaySystemSettings(context)
+                // Re-send GET_ID3_INFO every 6s so com.tw.bt keeps oz=true even after phone reconnect
+                if (tick % 3 == 0) {
+                    TopwayProjectionReceiver.requestZLinkHandshake(context)
+                }
+                tick++
                 delay(2_000L)
             }
         }

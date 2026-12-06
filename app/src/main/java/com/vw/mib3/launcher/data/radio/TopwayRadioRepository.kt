@@ -65,16 +65,21 @@ class TopwayRadioRepository(
         private const val HANDLER_NAME = "VwMib3Radio"
         private const val PREFS_NAME = "vw_mib3_radio_presets"
 
+        private const val RADIO_TW_MODULE_ID = 1
         private const val MSG_SOURCE = 0x0301
         private const val MSG_RADIO_STATE = 0x0401
         private const val MSG_RADIO_FREQ = 0x0402
         private const val MSG_RADIO_RDS_FLAG = 0x0404
         private const val MSG_RADIO_RDS_PS = 0x0405
         private const val MSG_RADIO_RDS_RT = 0x0406
+        private const val MSG_RADIO_SERVICE = 0x9e00
+        private const val MSG_AUDIO_SOURCE_SWITCH = 0x9e11
 
+        // Exact 13-channel table verified from com.tw.radio (com.eckom.xtlibrary.b.h.d.c.open)
         private val RADIO_CHANNELS = shortArrayOf(
-            0x0109, 0x010a, 0x0301, 0x0401, 0x0402,
-            0x0404, 0x0405, 0x0406, 0x9e00.toShort(), 0x9e01.toShort()
+            0x0109, 0x010a, 0x0112, 0x0201, 0x0203, 0x0301,
+            0x0401, 0x0402, 0x0404, 0x0405, 0x0406,
+            0x9e00.toShort(), 0x9e01.toShort()
         )
     }
 
@@ -89,7 +94,7 @@ class TopwayRadioRepository(
     private val _radioState = MutableStateFlow(RadioState(presets = loadSavedPresets()))
     val radioState: StateFlow<RadioState> = _radioState.asStateFlow()
 
-    private val _radioDebug = MutableStateFlow("Radio: inicializando TWUtil 0x0401..0x0406...")
+    private val _radioDebug = MutableStateFlow("Radio: inicializando TWUtil(1)...")
     val radioDebug: StateFlow<String> = _radioDebug.asStateFlow()
 
     private var logoObserverJob: Job? = null
@@ -118,7 +123,6 @@ class TopwayRadioRepository(
             when (msg.what) {
                 MSG_SOURCE -> {
                     lastSourceCode = msg.arg1
-                    // On Topway TS10 (verified in CommandService.mSource): 1 = Radio
                     val isRadioSrc = (msg.arg1 == 1)
                     _radioState.update { it.copy(isRadioAudioActive = isRadioSrc) }
                     updateDebug()
@@ -208,11 +212,11 @@ class TopwayRadioRepository(
     fun start() {
         registerWifiCallback()
         if (!twUtil.isOpened) {
-            val opened = twUtil.open(RADIO_CHANNELS)
+            // Exact constructor TWUtil(1) verified in com.eckom.xtlibrary.b.h.d.b.<clinit>
+            val opened = twUtil.open(RADIO_CHANNELS, moduleId = RADIO_TW_MODULE_ID)
             if (opened) {
                 twUtil.addHandler(HANDLER_NAME, radioHandler)
                 _radioState.update { it.copy(isHardwareConnected = true) }
-                // Query current radio state & frequency from MCU (same as com.tw.radio)
                 twUtil.write(MSG_RADIO_STATE, 0, 0)
             }
         }
@@ -230,30 +234,47 @@ class TopwayRadioRepository(
         twUtil.close(HANDLER_NAME)
     }
 
-    /** Activates hardware FM/AM Radio source so sound switches cleanly to the tuner. */
+    /**
+     * Exact hardware Radio activation sequence verified from com.tw.radio RadioModel.onResume():
+     * 1) TWUtil(1).write(0x9e11, 0xc0, 0x01) -> switches Topway DSP/MCU audio source to Radio tuner!
+     * 2) TWUtil(1).write(0x9e00, 1)          -> marks Radio UI/service active on MCU!
+     * 3) TWUtil(1).write(0x0401, 0, 0)       -> requests current frequency, band & RDS!
+     */
     fun activateRadioSource() {
+        if (!twUtil.isOpened) start()
         _radioState.update { it.copy(isRadioAudioActive = true) }
-        val freqStr = _radioState.value.formattedFrequency
-        // Tell Topway MCU to switch source to Radio (1) + ask CommandService to open current freq
         if (twUtil.isOpened) {
-            twUtil.write(MSG_SOURCE, 1, 0)
+            twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
+            twUtil.write(MSG_RADIO_SERVICE, 1)
             twUtil.write(MSG_RADIO_STATE, 0, 0)
+            radioHandler.postDelayed({
+                if (twUtil.isOpened) {
+                    twUtil.write(MSG_RADIO_STATE, 0, 0)
+                }
+            }, 220L)
         }
-        commandRepository.radioOpenChannel(freqStr)
+        commandRepository.radioOpenChannel(_radioState.value.formattedFrequency)
         updateDebug()
     }
 
-    /** Leaves Radio active UI mode (e.g., when switching back to Bluetooth / ZLink). */
+    /** Leaves Radio active UI mode and releases hardware Radio audio cleanly (`0x9e11, 0xc0, 0x81`). */
     fun setRadioUiActive(active: Boolean) {
         if (active) {
             activateRadioSource()
         } else {
+            if (twUtil.isOpened && _radioState.value.isRadioAudioActive) {
+                twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x81)
+                twUtil.write(MSG_RADIO_SERVICE, 0)
+            }
             _radioState.update { it.copy(isRadioAudioActive = false) }
+            updateDebug()
         }
     }
 
     fun seekNext() {
+        if (!twUtil.isOpened) start()
         if (twUtil.isOpened) {
+            twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
             twUtil.write(MSG_RADIO_STATE, 2, 1)
         }
         commandRepository.radioSearchNext()
@@ -261,7 +282,9 @@ class TopwayRadioRepository(
     }
 
     fun seekPrevious() {
+        if (!twUtil.isOpened) start()
         if (twUtil.isOpened) {
+            twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
             twUtil.write(MSG_RADIO_STATE, 2, 0)
         }
         commandRepository.radioSearchPrevious()
@@ -269,24 +292,36 @@ class TopwayRadioRepository(
     }
 
     fun stepNext() {
-        val nextFreq = computeSteppedFrequency(+1)
-        tuneToFrequency(nextFreq)
+        if (!twUtil.isOpened) start()
+        if (twUtil.isOpened) {
+            // Exact RadioModel.ac() step-up command: write(0x0401, 1, 1)
+            twUtil.write(MSG_RADIO_STATE, 1, 1)
+        } else {
+            tuneToFrequency(computeSteppedFrequency(+1))
+        }
         commandRepository.radioNext()
     }
 
     fun stepPrevious() {
-        val prevFreq = computeSteppedFrequency(-1)
-        tuneToFrequency(prevFreq)
+        if (!twUtil.isOpened) start()
+        if (twUtil.isOpened) {
+            // Exact RadioModel._b() step-down command: write(0x0401, 1, 0)
+            twUtil.write(MSG_RADIO_STATE, 1, 0)
+        } else {
+            tuneToFrequency(computeSteppedFrequency(-1))
+        }
         commandRepository.radioPrevious()
     }
 
     fun toggleBand() {
+        if (!twUtil.isOpened) start()
         val cur = _radioState.value
         val nextIsAm = !cur.isAmBand
         val nextBand = if (nextIsAm) "AM1" else "FM1"
         val nextFreq = if (nextIsAm) 1020 else 9810
         if (twUtil.isOpened) {
-            twUtil.write(MSG_RADIO_STATE, 1, 1)
+            // Exact RadioModel.sa() band switch: write(0x0401, 5, bandIndex)
+            twUtil.write(MSG_RADIO_STATE, 5, if (nextIsAm) 3 else 0)
         }
         commandRepository.radioBandChange()
         _radioState.update {

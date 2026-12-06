@@ -54,14 +54,17 @@ class TopwayCanRepository(
         private const val ODOMETER_PERSIST_INTERVAL_MS = 8_000L
         private const val RECONNECT_DELAY_MS = 4_000L
 
-        // Exact Topway VW Gol CAN Bus TWUtil protocol decoded from com.tw.car.VWActivity
+        // Exact Topway VW Gol CAN Bus TWUtil protocol decoded from com.tw.car.VWActivity & com.tw.carinfoservice
         private const val VW_TW_HANDLER_NAME = "VwMib3CarInfo"
         private const val VW_CAN_WHAT = 0x0501
+        private const val VW_CAN_TEMP_WHAT = 0x0508
+        private const val VW_CAN_ENGINE_SPEED_WHAT = 0x050b
         private const val VW_CAN_REQ_CMD = 0x90
         private const val VW_CAN_INFO_ID = 0x41
         private const val VW_TW_POLL_INTERVAL_MS = 1_200L
         private val VW_CAN_CHANNELS = shortArrayOf(
-            0x010a, 0x0501, 0x0508, 0x010b, 0x0201, 0x020b, 0x9f1c.toShort()
+            0x010a, 0x0501, 0x0507, 0x0508, 0x050b, 0x050c, 0x050e,
+            0x010b, 0x0201, 0x020b, 0x9f1c.toShort()
         )
     }
 
@@ -84,9 +87,13 @@ class TopwayCanRepository(
     @Volatile
     private var lastVwTwPacketMs = 0L
     @Volatile
+    private var lastRpm050bMs = 0L
+    @Volatile
     private var vwTwPackets = 0
     @Volatile
     private var vwTwLastInfo = ""
+    @Volatile
+    private var vwTwOtherIds = ""
     @Volatile
     private var callbackHits = 0
     @Volatile
@@ -103,85 +110,128 @@ class TopwayCanRepository(
 
     private val vwTwHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            if (msg.what != VW_CAN_WHAT) return
-            val data = msg.obj as? ByteArray ?: return
-            if (msg.arg1 != VW_CAN_INFO_ID || data.isEmpty()) return
-
-            vwTwPackets++
-            lastVwTwPacketMs = System.currentTimeMillis()
-            val subType = data[0].toInt() and 0xFF
-
-            when (subType) {
-                2 -> if (data.size >= 13) {
-                    val rpm = ((data[1].toInt() and 0xFF) shl 8) or (data[2].toInt() and 0xFF)
-                    val speedRaw100 = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
-                    val speedKmh = (speedRaw100 / 100f).roundToInt().coerceIn(0, 260)
-                    val volts = (((data[5].toInt() and 0xFF) shl 8) or (data[6].toInt() and 0xFF)) / 100f
-                    val tempRaw = ((data[7].toInt() shl 8) or (data[8].toInt() and 0xFF)).toShort()
-                    val ambientC = tempRaw / 10f
-                    val odoKm = ((data[9].toInt() and 0xFF) shl 16) or
-                        ((data[10].toInt() and 0xFF) shl 8) or
-                        (data[11].toInt() and 0xFF)
-                    val fuelLiters = (data[12].toInt() and 0xFF).toFloat()
-
-                    if (odoKm > 0) {
-                        hasValidCanOdometer = true
-                    }
-                    vwTwLastInfo = "rpm=$rpm spd=$speedKmh odo=$odoKm V=%.2f T=%.1fC fuel=%.0fL"
-                        .format(volts, ambientC, fuelLiters)
-
-                    updateReal { cur ->
-                        val estimatedRange = if (cur.rangeKm > 0f) {
-                            cur.rangeKm
-                        } else if (fuelLiters > 0f) {
-                            (fuelLiters * 12.5f)
-                        } else {
-                            cur.rangeKm
+            when (msg.what) {
+                VW_CAN_ENGINE_SPEED_WHAT -> {
+                    // Verified in com.tw.carinfoservice Lc/b/a/h/b$a: 0x050b -> arg2=RPM, arg1=Speed
+                    vwTwPackets++
+                    lastVwTwPacketMs = System.currentTimeMillis()
+                    val rawSpd = msg.arg1
+                    val rawRpm = msg.arg2
+                    val hasRpm = rawRpm in 0..8500 && rawRpm != 0xFFFF
+                    val hasSpd = rawSpd in 0..260 && rawSpd != 0xFFFF
+                    if (hasRpm) lastRpm050bMs = lastVwTwPacketMs
+                    vwTwOtherIds = "0x050b(spd=$rawSpd,rpm=$rawRpm)"
+                    if (hasRpm || hasSpd) {
+                        updateReal { cur ->
+                            cur.copy(
+                                isConnected = true,
+                                rpm = if (hasRpm) rawRpm else cur.rpm,
+                                speedKmh = if (hasSpd) rawSpd else cur.speedKmh
+                            )
                         }
-                        cur.copy(
-                            isConnected = true,
-                            rpm = rpm.coerceIn(0, 8500),
-                            speedKmh = speedKmh,
-                            batteryVoltage = if (volts in 5f..20f) volts else cur.batteryVoltage,
-                            batteryVoltageUnit = "V",
-                            ambientTempC = if (ambientC in -40f..80f) ambientC else cur.ambientTempC,
-                            ambientTempUnit = "°C",
-                            odometerKm = if (odoKm > 0) odoKm.toDouble() else cur.odometerKm,
-                            odometerUnit = "km",
-                            isUsingOdometerFallback = !hasValidCanOdometer,
-                            fuelLiters = fuelLiters.coerceIn(0f, 80f),
-                            fuelUnit = "L",
-                            rangeKm = estimatedRange
-                        )
                     }
+                    return
                 }
 
-                1 -> if (data.size >= 2) {
-                    val flags = data[1].toInt() and 0xFF
-                    val seatbeltWarn = (flags and 0x80) == 0x80
-                    val washerWarn = (flags and 0x40) == 0x40
-                    // Verified from com.tw.car.VWActivity: bit 0x20 == 1 means brake RELEASED, 0 means PULLED UP
-                    val handbrakeUp = (flags and 0x20) != 0x20
-                    updateReal {
-                        it.copy(
-                            isConnected = true,
-                            driverSeatbeltWarning = seatbeltWarn,
-                            washingFluidWarning = washerWarn,
-                            handbrakeEngaged = handbrakeUp
-                        )
+                VW_CAN_TEMP_WHAT -> {
+                    val data = msg.obj as? ByteArray ?: return
+                    if (data.size >= 2) {
+                        val temp = data[1].toInt()
+                        if (temp in -40..80) {
+                            updateReal { it.copy(isConnected = true, ambientTempC = temp.toFloat(), ambientTempUnit = "°C") }
+                        }
                     }
+                    return
                 }
 
-                3 -> if (data.size >= 2) {
-                    val flags = data[1].toInt() and 0xFF
-                    val lowFuelWarn = (flags and 0x80) == 0x80
-                    val lowBattWarn = (flags and 0x40) == 0x40
-                    updateReal {
-                        it.copy(
-                            isConnected = true,
-                            oilWarning = lowFuelWarn || it.oilWarning,
-                            voltageWarning = lowBattWarn
-                        )
+                VW_CAN_WHAT -> {
+                    val data = msg.obj as? ByteArray ?: return
+                    if (data.isEmpty()) return
+                    vwTwPackets++
+                    val now = System.currentTimeMillis()
+                    lastVwTwPacketMs = now
+
+                    if (msg.arg1 != VW_CAN_INFO_ID) {
+                        val hex = data.take(8).joinToString("") { "%02X".format(it) }
+                        vwTwOtherIds = "0x%02X[%s]".format(msg.arg1, hex)
+                        return
+                    }
+
+                    val subType = data[0].toInt() and 0xFF
+                    when (subType) {
+                        2 -> if (data.size >= 13) {
+                            val rpm = ((data[1].toInt() and 0xFF) shl 8) or (data[2].toInt() and 0xFF)
+                            val speedRaw100 = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                            val speedKmh = (speedRaw100 / 100f).roundToInt().coerceIn(0, 260)
+                            val volts = (((data[5].toInt() and 0xFF) shl 8) or (data[6].toInt() and 0xFF)) / 100f
+                            val tempRaw = ((data[7].toInt() shl 8) or (data[8].toInt() and 0xFF)).toShort()
+                            val ambientC = tempRaw / 10f
+                            val odoKm = ((data[9].toInt() and 0xFF) shl 16) or
+                                ((data[10].toInt() and 0xFF) shl 8) or
+                                (data[11].toInt() and 0xFF)
+                            val fuelLiters = (data[12].toInt() and 0xFF).toFloat()
+
+                            if (odoKm > 0) {
+                                hasValidCanOdometer = true
+                            }
+                            val rawHex = data.joinToString("") { "%02X".format(it) }
+                            vwTwLastInfo = "rpm=$rpm spd=$speedKmh odo=$odoKm V=%.2f T=%.1fC fuel=%.0fL [%s]"
+                                .format(volts, ambientC, fuelLiters, rawHex)
+
+                            val prefer050bRpm = (now - lastRpm050bMs) < 3_500L && rpm == 0
+                            updateReal { cur ->
+                                val estimatedRange = if (cur.rangeKm > 0f) {
+                                    cur.rangeKm
+                                } else if (fuelLiters > 0f) {
+                                    (fuelLiters * 12.5f)
+                                } else {
+                                    cur.rangeKm
+                                }
+                                cur.copy(
+                                    isConnected = true,
+                                    rpm = if (prefer050bRpm) cur.rpm else rpm.coerceIn(0, 8500),
+                                    speedKmh = speedKmh,
+                                    batteryVoltage = if (volts in 5f..20f) volts else cur.batteryVoltage,
+                                    batteryVoltageUnit = "V",
+                                    ambientTempC = if (ambientC in -40f..80f) ambientC else cur.ambientTempC,
+                                    ambientTempUnit = "°C",
+                                    odometerKm = if (odoKm > 0) odoKm.toDouble() else cur.odometerKm,
+                                    odometerUnit = "km",
+                                    isUsingOdometerFallback = !hasValidCanOdometer,
+                                    fuelLiters = fuelLiters.coerceIn(0f, 80f),
+                                    fuelUnit = "L",
+                                    rangeKm = estimatedRange
+                                )
+                            }
+                        }
+
+                        1 -> if (data.size >= 2) {
+                            val flags = data[1].toInt() and 0xFF
+                            val seatbeltWarn = (flags and 0x80) == 0x80
+                            val washerWarn = (flags and 0x40) == 0x40
+                            val handbrakeUp = (flags and 0x20) != 0x20
+                            updateReal {
+                                it.copy(
+                                    isConnected = true,
+                                    driverSeatbeltWarning = seatbeltWarn,
+                                    washingFluidWarning = washerWarn,
+                                    handbrakeEngaged = handbrakeUp
+                                )
+                            }
+                        }
+
+                        3 -> if (data.size >= 2) {
+                            val flags = data[1].toInt() and 0xFF
+                            val lowFuelWarn = (flags and 0x80) == 0x80
+                            val lowBattWarn = (flags and 0x40) == 0x40
+                            updateReal {
+                                it.copy(
+                                    isConnected = true,
+                                    oilWarning = lowFuelWarn || it.oilWarning,
+                                    voltageWarning = lowBattWarn
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -750,7 +800,8 @@ class TopwayCanRepository(
 
     private fun buildVwCanStatusPrefix(aidlNote: String): String {
         val twNote = if (vwTwUtil.isOpened) {
-            "VW-TWUtil OK(pkts=$vwTwPackets ${vwTwLastInfo.ifBlank { "esperando 0x41" }})"
+            val extra = if (vwTwOtherIds.isNotBlank()) " $vwTwOtherIds" else ""
+            "VW-TWUtil OK(pkts=$vwTwPackets ${vwTwLastInfo.ifBlank { "esperando 0x41" }}$extra)"
         } else {
             "VW-TWUtil OFF(${vwTwUtil.lastError ?: "N/A"})"
         }
