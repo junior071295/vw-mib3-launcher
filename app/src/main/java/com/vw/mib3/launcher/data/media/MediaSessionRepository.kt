@@ -94,6 +94,8 @@ class MediaSessionRepository(
     private var currentTrackFetchJob: Job? = null
     private var systemSettingsPollJob: Job? = null
     private var lastArtworkTrackKey: String? = null
+    private var lastActiveLocalPackage: String? = null
+    private var lastSuppressedBtTitle: String? = null
     private var isListening = false
     private var isReceiverRegistered = false
     private var isNetworkCallbackRegistered = false
@@ -141,9 +143,13 @@ class MediaSessionRepository(
     private val passiveTwHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
             if (msg.what == MSG_SOURCE) {
-                // When Topway MCU switches away from Bluetooth Audio (arg1 != 8), mark stale BT snapshot paused
-                // so local Android apps (Spotify, YT Music, etc.) take over Now Playing immediately!
-                if (msg.arg1 != 8) {
+                if (msg.arg1 == 8) {
+                    // MCU explicitly switched hardware audio to Bluetooth: allow BT to take over!
+                    lastActiveLocalPackage = null
+                    lastSuppressedBtTitle = null
+                    reEvaluateActiveSource()
+                } else {
+                    // MCU switched away from Bluetooth Audio: mark stale BT snapshot paused
                     val cur = ProjectionMediaBridge.notificationMedia.value
                     if (cur != null && cur.packageName == "com.tw.bt" && cur.isPlaying) {
                         ProjectionMediaBridge.update(cur.copy(isPlaying = false))
@@ -287,6 +293,8 @@ class MediaSessionRepository(
 
     /** Switches Topway hardware audio back to Bluetooth Music (`0x9e11, 0xc0, 0x08`) & unlocks ID3. */
     fun activateBluetoothAudio() {
+        lastActiveLocalPackage = null
+        lastSuppressedBtTitle = null
         if (passiveTwUtil.isOpened) {
             passiveTwUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x08)
         }
@@ -307,12 +315,14 @@ class MediaSessionRepository(
         systemSettingsPollJob = scope.launch {
             var tick = 0
             while (isActive) {
-                TopwayProjectionReceiver.pollTopwaySystemSettings(context)
-                // Fast 1.5s BT ID3 ping keeps com.tw.bt oz=true and refreshes track changes rapidly
-                if (tick % 6 == 0) {
-                    TopwayProjectionReceiver.requestZLinkHandshake(context)
-                } else {
-                    TopwayProjectionReceiver.requestBtId3Only(context)
+                // Only poll com.tw.bt ID3 when a local streaming app (Spotify, YT Music, etc.) is NOT the active source
+                if (lastActiveLocalPackage == null) {
+                    TopwayProjectionReceiver.pollTopwaySystemSettings(context)
+                    if (tick % 6 == 0) {
+                        TopwayProjectionReceiver.requestZLinkHandshake(context)
+                    } else {
+                        TopwayProjectionReceiver.requestBtId3Only(context)
+                    }
                 }
                 tick++
                 delay(1_500L)
@@ -473,7 +483,16 @@ class MediaSessionRepository(
     }
 
     private fun isControllerPlaying(controller: MediaController): Boolean {
-        return controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        return when (controller.playbackState?.state) {
+            PlaybackState.STATE_PLAYING,
+            PlaybackState.STATE_BUFFERING,
+            PlaybackState.STATE_CONNECTING,
+            PlaybackState.STATE_SKIPPING_TO_NEXT,
+            PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+            PlaybackState.STATE_FAST_FORWARDING,
+            PlaybackState.STATE_REWINDING -> true
+            else -> false
+        }
     }
 
     private fun reEvaluateActiveSource() {
@@ -499,6 +518,9 @@ class MediaSessionRepository(
         } ?: controllers.firstOrNull {
             !isProjectionPackage(it.packageName) && isControllerPlaying(it)
         }
+        val stickyLocalController = lastActiveLocalPackage?.let { stickyPkg ->
+            controllers.firstOrNull { it.packageName == stickyPkg }
+        }
         val pausedProjectionWithMeta = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && hasActiveMetadata(it)
         }
@@ -508,23 +530,44 @@ class MediaSessionRepository(
 
         // Priority 1: ZLink / Projection session that HAS real MediaMetadata
         if (playingProjectionWithMeta != null) {
+            lastActiveLocalPackage = null
             attachAndSyncController(playingProjectionWithMeta)
             return
         }
 
-        // Priority 2: Actively playing local Android music apps (Spotify, YT Music, Apple Music, Poweramp)
-        // Must beat com.tw.bt because com.tw.bt often leaves isPlaying=true stale after switching to Spotify!
+        // Priority 2: Actively playing (or buffering/skipping) local Android streaming app
+        // (Spotify, YT Music, Apple Music, Poweramp, etc.) — remembers this app as sticky!
         if (playingLocal != null) {
+            lastActiveLocalPackage = playingLocal.packageName
             val curBt = ProjectionMediaBridge.notificationMedia.value
-            if (curBt != null && curBt.packageName == "com.tw.bt" && curBt.isPlaying) {
-                ProjectionMediaBridge.update(curBt.copy(isPlaying = false))
+            if (curBt != null && curBt.packageName == "com.tw.bt") {
+                lastSuppressedBtTitle = curBt.title
+                if (curBt.isPlaying) {
+                    ProjectionMediaBridge.update(curBt.copy(isPlaying = false))
+                }
             }
             attachAndSyncController(playingLocal)
             return
         }
 
-        // Priority 3: Live Topway Bluetooth / ZLink SEND_ID3_INFO or 0x9f00 metadata!
+        // Check whether Bluetooth/Bridge actually started a GENUINELY NEW stream/track
+        val isGenuineNewBtStream = projectionNotif != null && projectionNotif.isPlaying && (
+            lastActiveLocalPackage == null ||
+                (!lastSuppressedBtTitle.isNullOrBlank() &&
+                    !projectionNotif.title.equals(lastSuppressedBtTitle, ignoreCase = true))
+            )
+
+        // Priority 3: Sticky last-active local app (stays attached when paused or transitioning tracks
+        // so Bluetooth never hijacks Now Playing mid-skip!)
+        if (stickyLocalController != null && !isGenuineNewBtStream) {
+            attachAndSyncController(stickyLocalController)
+            return
+        }
+
+        // Priority 4: Live Topway Bluetooth / ZLink SEND_ID3_INFO or 0x9f00 metadata!
         if (projectionNotif != null && projectionNotif.isPlaying) {
+            lastActiveLocalPackage = null
+            lastSuppressedBtTitle = null
             detachController()
             val labelOverride = if (anyConnectedProjection != null &&
                 anyConnectedProjection.packageName.contains("zlink", true)
@@ -542,6 +585,11 @@ class MediaSessionRepository(
             return
         }
 
+        if (pausedLocal != null) {
+            attachAndSyncController(pausedLocal)
+            return
+        }
+
         if (projectionNotif != null) {
             detachController()
             val labelOverride = if (anyConnectedProjection != null &&
@@ -552,11 +600,6 @@ class MediaSessionRepository(
                 projectionNotif.sourceLabel
             }
             syncFromNotificationSnapshot(projectionNotif.copy(sourceLabel = labelOverride))
-            return
-        }
-
-        if (pausedLocal != null) {
-            attachAndSyncController(pausedLocal)
             return
         }
 
