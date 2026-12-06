@@ -251,6 +251,12 @@ fun ExpandedNowPlayingView(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            MediaSourceBadgeIcon(
+                                isRadio = isRadio,
+                                packageName = nowPlaying.packageName,
+                                sourceLabel = nowPlaying.sourceLabel,
+                                sizeDp = 24
+                            )
                             SourceModePill(
                                 isRadioSelected = isRadio,
                                 onSelectRadio = onSelectRadioMode

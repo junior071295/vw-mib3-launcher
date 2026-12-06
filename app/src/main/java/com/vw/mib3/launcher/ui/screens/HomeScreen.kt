@@ -186,8 +186,6 @@ fun HomeScreen(
                                 onRadioSeekPrev = onRadioSeekPrev,
                                 onRadioToggleBand = onRadioToggleBand,
                                 onRadioSeekNext = onRadioSeekNext,
-                                onOpenGoogleMaps = onOpenGoogleMaps,
-                                onOpenWaze = onOpenWaze,
                                 onOpenNotificationSettings = onOpenNotificationSettings,
                                 modifier = Modifier.fillMaxSize()
                             )

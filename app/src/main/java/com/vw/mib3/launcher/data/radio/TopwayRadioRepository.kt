@@ -100,6 +100,13 @@ class TopwayRadioRepository(
     private val _radioDebug = MutableStateFlow("Radio: inicializando TWUtil(1)...")
     val radioDebug: StateFlow<String> = _radioDebug.asStateFlow()
 
+    // Per-band hardware preset tables synced directly with MCU 0x0402 (keeps UI memories & steering wheel 100% coherent!)
+    private val fm1Presets = loadSavedPresets().toMutableList()
+    private val fm2Presets = RadioState.DEFAULT_FM_PRESETS.map { it.copy(band = "FM2") }.toMutableList()
+    private val amPresets = listOf(540, 620, 740, 1020, 1170, 1370).mapIndexed { i, f ->
+        RadioPreset(slot = i, band = "AM1", frequencyRaw = f, label = "")
+    }.toMutableList()
+
     private var logoObserverJob: Job? = null
     private var rdsTrackObserverJob: Job? = null
     private var logoSyncJob: Job? = null
@@ -140,16 +147,14 @@ class TopwayRadioRepository(
                             // Band index from MCU (verified in e.a(Message): 0=FM1, 1=FM2, 2=AM)
                             currentBandIndex = msg.arg2.coerceIn(0, 2)
                             val isAm = (currentBandIndex == 2)
-                            val bandLabel = when (currentBandIndex) {
-                                1 -> "FM2"
-                                2 -> "AM1"
-                                else -> "FM1"
-                            }
+                            val bandLabel = bandLabelForIndex(currentBandIndex)
+                            val activeBandPresets = presetsListForBand(currentBandIndex).toList()
                             _radioState.update {
                                 it.copy(
                                     isHardwareConnected = true,
                                     isAmBand = isAm,
-                                    band = bandLabel
+                                    band = bandLabel,
+                                    presets = activeBandPresets
                                 )
                             }
                         }
@@ -167,12 +172,12 @@ class TopwayRadioRepository(
                         }
 
                         4 -> {
-                            // Active preset index from MCU
+                            // Active preset index from MCU (0..5)
                             val slot = msg.arg2
                             _radioState.update {
                                 it.copy(
                                     isHardwareConnected = true,
-                                    activePresetSlot = if (slot in it.presets.indices) slot else it.activePresetSlot
+                                    activePresetSlot = if (slot in it.presets.indices) slot else -1
                                 )
                             }
                         }
@@ -185,17 +190,49 @@ class TopwayRadioRepository(
                 }
 
                 MSG_RADIO_FREQ -> {
+                    // Exact incoming 0x0402 format verified in com.eckom.xtlibrary.b.h.b.b.handleMessage (1eefca):
+                    // slot = arg1 & 0xFF, bandIdx = (arg1 >> 8) & 0xFF, pi = (arg1 >> 16) & 0xFFFF, freq = arg2, ps = obj
                     radioPacketCount++
                     val rawFreq = msg.arg2
-                    val slotOrFlag = msg.arg1 and 0xFF
+                    val slot = msg.arg1 and 0xFF
+                    val bandIdx = ((msg.arg1 ushr 8) and 0xFF).coerceIn(0, 2)
                     val piCode = (msg.arg1 ushr 16) and 0xFFFF
+                    val psLabel = (msg.obj as? String)?.trim().orEmpty()
+
                     if (piCode > 0) {
                         _radioState.update { it.copy(isHardwareConnected = true, rdsPiHex = "%04X".format(piCode)) }
                     }
-                    // 0x0402 delivers preset-table dumps (arg1 = 0..17) AND direct-tune replies (arg1 = 0xFF).
-                    // Only treat as live frequency if arg1 == 0xFF OR before any 0x0401(arg1=2) has arrived.
-                    if (rawFreq > 0 && (slotOrFlag == 0xFF || !receivedLiveFreq401)) {
-                        applyLiveFrequencyFromHardware(rawFreq, "")
+
+                    if (rawFreq > 0 && slot in 0..5) {
+                        val (normFreq, isAm) = normalizeHardwareFrequency(rawFreq, bandIdx)
+                        val targetBandIdx = if (isAm) 2 else bandIdx
+                        val bandLabel = bandLabelForIndex(targetBandIdx)
+                        val list = presetsListForBand(targetBandIdx)
+                        val prevPreset = list[slot]
+                        val updatedPreset = RadioPreset(
+                            slot = slot,
+                            band = bandLabel,
+                            frequencyRaw = normFreq,
+                            label = psLabel.ifBlank { if (prevPreset.frequencyRaw == normFreq) prevPreset.label else "" }
+                        )
+                        list[slot] = updatedPreset
+                        if (targetBandIdx == 0) {
+                            persistPresets(list)
+                        }
+                        if (targetBandIdx == currentBandIndex) {
+                            _radioState.update { cur ->
+                                val matching = list.indexOfFirst { it.frequencyRaw == cur.frequencyRaw }
+                                cur.copy(
+                                    isHardwareConnected = true,
+                                    presets = list.toList(),
+                                    activePresetSlot = if (matching >= 0) matching else cur.activePresetSlot
+                                )
+                            }
+                        }
+                        // Hydrate cached GPS station name for this hardware preset slot offline!
+                        hydratePresetLabelFromCache(targetBandIdx, slot, normFreq)
+                    } else if (rawFreq > 0 && (slot == 0xFF || !receivedLiveFreq401)) {
+                        applyLiveFrequencyFromHardware(rawFreq, psLabel)
                     }
                     updateDebug()
                 }
@@ -229,11 +266,38 @@ class TopwayRadioRepository(
         }
     }
 
-    private fun normalizeHardwareFrequency(rawFreq: Int): Pair<Int, Boolean> {
+    private fun bandLabelForIndex(bandIdx: Int): String = when (bandIdx) {
+        1 -> "FM2"
+        2 -> "AM1"
+        else -> "FM1"
+    }
+
+    private fun presetsListForBand(bandIdx: Int): MutableList<RadioPreset> = when (bandIdx) {
+        1 -> fm2Presets
+        2 -> amPresets
+        else -> fm1Presets
+    }
+
+    private fun hydratePresetLabelFromCache(bandIdx: Int, slot: Int, freqRaw: Int) {
+        val cleanBand = if (bandIdx == 2) "AM" else "FM"
+        scope.launch {
+            val cached = radioCacheDao.getLatestCachedByFrequency(cleanBand, freqRaw) ?: return@launch
+            val savedName = cached.stationName.takeIf { isMeaningfulStationName(it) } ?: return@launch
+            val list = presetsListForBand(bandIdx)
+            if (slot in list.indices && list[slot].frequencyRaw == freqRaw && list[slot].label != savedName) {
+                list[slot] = list[slot].copy(label = savedName)
+                if (bandIdx == currentBandIndex) {
+                    _radioState.update { it.copy(presets = list.toList()) }
+                }
+            }
+        }
+    }
+
+    private fun normalizeHardwareFrequency(rawFreq: Int, bandIdxHint: Int = currentBandIndex): Pair<Int, Boolean> {
         val isAm = when {
             rawFreq in RadioState.AM_MIN_KHZ..RadioState.AM_MAX_KHZ -> true
             rawFreq >= 6000 -> false
-            else -> (currentBandIndex == 2)
+            else -> (bandIdxHint == 2)
         }
         val normalized = if (!isAm && rawFreq >= 60000) rawFreq / 10 else rawFreq
         return normalized to isAm
@@ -427,8 +491,9 @@ class TopwayRadioRepository(
         val cur = _radioState.value
         val nextIsAm = !cur.isAmBand
         val nextBandIdx = if (nextIsAm) 2 else 0 // Verified in e.sa(int): 0=FM1, 1=FM2, 2=AM!
-        val nextBand = if (nextIsAm) "AM1" else "FM1"
-        val nextFreq = if (nextIsAm) 1020 else 9810
+        val nextBand = bandLabelForIndex(nextBandIdx)
+        val bandPresets = presetsListForBand(nextBandIdx).toList()
+        val nextFreq = bandPresets.firstOrNull()?.frequencyRaw ?: if (nextIsAm) 1020 else 9810
         currentBandIndex = nextBandIdx
         if (twUtil.isOpened) {
             twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
@@ -443,6 +508,7 @@ class TopwayRadioRepository(
                 isAmBand = nextIsAm,
                 band = nextBand,
                 frequencyRaw = nextFreq,
+                presets = bandPresets,
                 rdsPsName = "",
                 rdsRadioText = "",
                 rdsSongTitle = "",
@@ -468,7 +534,6 @@ class TopwayRadioRepository(
             twUtil.write(MSG_RADIO_SERVICE, 1)
             // Exact RadioModel.ta(freq): write(0x0402, 0xFF, freqRaw)
             twUtil.write(MSG_RADIO_FREQ, 0xFF, clamped)
-            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 200L)
         } else {
             commandRepository.radioOpenChannel(RadioState.formatFrequency(cur.band, clamped))
         }
@@ -497,11 +562,20 @@ class TopwayRadioRepository(
         tuneToFrequency(target)
     }
 
+    /**
+     * Exact hardware preset recall verified from `RadioActivity.onPClick(slot)` -> `e.a(false, slot)`:
+     * `TWUtil(1).write(0x0402, slot, bandIndex)` — switches INSTANTLY to hardware preset `slot` with
+     * ZERO scanning and 100% coherence with steering wheel buttons!
+     */
     fun selectPreset(slot: Int) {
         if (!twUtil.isOpened) start()
         val preset = _radioState.value.presets.getOrNull(slot) ?: return
         val isAm = preset.band.startsWith("AM", ignoreCase = true)
-        val targetBandIdx = if (isAm) 2 else 0
+        val targetBandIdx = when {
+            isAm -> 2
+            preset.band.equals("FM2", ignoreCase = true) -> 1
+            else -> 0
+        }
         _radioState.update {
             it.copy(
                 isAmBand = isAm,
@@ -522,9 +596,8 @@ class TopwayRadioRepository(
                 currentBandIndex = targetBandIdx
                 twUtil.write(MSG_RADIO_STATE, 5, targetBandIdx)
             }
-            // Tune directly to the saved preset frequency using ta(freq) = write(0x0402, 0xFF, freq)
-            twUtil.write(MSG_RADIO_FREQ, 0xFF, preset.frequencyRaw)
-            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 220L)
+            // Exact RadioActivity.onPClick(slot): write(0x0402, slot, bandIdx) — instant, zero scan!
+            twUtil.write(MSG_RADIO_FREQ, slot, targetBandIdx)
         } else {
             commandRepository.radioSetChannel(slot)
             commandRepository.radioOpenChannel(preset.formattedFrequency)
@@ -532,19 +605,31 @@ class TopwayRadioRepository(
         resolveStationLogoForCurrent(preset.band, preset.frequencyRaw, preset.label)
     }
 
+    /**
+     * Exact hardware preset save verified from `com.tw.radio.d.onLongClick(slot)` -> `e.ua(slot)`:
+     * `TWUtil(1).write(0x0401, 8, slot)` — writes the currently tuned frequency directly into the
+     * MCU's hardware preset slot so steering wheel Next/Prev matches our UI presets 100%!
+     */
     fun saveCurrentToPreset(slot: Int) {
         val cur = _radioState.value
-        val updated = cur.presets.toMutableList()
-        if (slot !in updated.indices) return
+        val bandList = presetsListForBand(currentBandIndex)
+        if (slot !in bandList.indices) return
         val newPreset = RadioPreset(
             slot = slot,
             band = cur.band,
             frequencyRaw = cur.frequencyRaw,
             label = cur.rdsPsName
         )
-        updated[slot] = newPreset
-        _radioState.update { it.copy(presets = updated, activePresetSlot = slot) }
-        persistPresets(updated)
+        bandList[slot] = newPreset
+        _radioState.update { it.copy(presets = bandList.toList(), activePresetSlot = slot) }
+        if (currentBandIndex == 0) {
+            persistPresets(bandList)
+        }
+        if (twUtil.isOpened) {
+            twUtil.write(MSG_RADIO_SERVICE, 1)
+            // Exact com.tw.radio.d.onLongClick(slot): write(0x0401, 8, slot)
+            twUtil.write(MSG_RADIO_STATE, 8, slot)
+        }
     }
 
     fun syncPendingRadioLogosIfOnline() {

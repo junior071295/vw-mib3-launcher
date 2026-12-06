@@ -99,7 +99,8 @@ class TopwayCanRepository(
     @Volatile
     private var vwTwLastInfo = ""
     @Volatile
-    private var vwTwOtherIds = ""
+    private var vwTw050bInfo = ""
+    private val vwTwOtherFrames = java.util.concurrent.ConcurrentHashMap<Int, String>()
     @Volatile
     private var callbackHits = 0
     @Volatile
@@ -128,7 +129,7 @@ class TopwayCanRepository(
                     val hasRpm = rawRpm in 0..8500 && rawRpm != 0xFFFF
                     val hasSpd = rawSpd in 0..260 && rawSpd != 0xFFFF
                     if (hasRpm) lastRpm050bMs = now
-                    vwTwOtherIds = "0x050b(spd=$rawSpd,rpm=$rawRpm)"
+                    vwTw050bInfo = "050b(spd=$rawSpd,rpm=$rawRpm)"
                     if (hasRpm || hasSpd) {
                         updateReal { cur ->
                             cur.copy(
@@ -161,7 +162,7 @@ class TopwayCanRepository(
 
                     if (msg.arg1 != VW_CAN_INFO_ID) {
                         val hex = data.take(8).joinToString("") { "%02X".format(it) }
-                        vwTwOtherIds = "0x%02X[%s]".format(msg.arg1, hex)
+                        vwTwOtherFrames[msg.arg1] = "0x%02X[%s]".format(msg.arg1, hex)
                         return
                     }
 
@@ -604,6 +605,7 @@ class TopwayCanRepository(
 
             scope.launch {
                 safeCall { aidl.registerCarServiceCallBack(serviceCallback) }
+                safeCall { aidl.pauseData(serviceCallback, false) }
                 safeCall { aidl.getData() }
                 safeCall { aidl.requestData() }
                 pollCarServiceOnce(aidl)
@@ -833,8 +835,14 @@ class TopwayCanRepository(
 
     private fun buildVwCanStatusPrefix(aidlNote: String): String {
         val twNote = if (vwTwUtil.isOpened) {
-            val extra = if (vwTwOtherIds.isNotBlank()) " $vwTwOtherIds" else ""
-            "VW-TWUtil OK(pkts=$vwTwPackets ${vwTwLastInfo.ifBlank { "esperando 0x41" }}$extra)"
+            val parts = buildList {
+                add(vwTwLastInfo.ifBlank { "esperando 0x41" })
+                if (vwTw050bInfo.isNotBlank()) add(vwTw050bInfo)
+                if (vwTwOtherFrames.isNotEmpty()) {
+                    add(vwTwOtherFrames.values.take(4).joinToString(" "))
+                }
+            }.joinToString(" ")
+            "VW-TWUtil OK(pkts=$vwTwPackets $parts)"
         } else {
             "VW-TWUtil OFF(${vwTwUtil.lastError ?: "N/A"})"
         }
