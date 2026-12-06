@@ -3,6 +3,7 @@ package com.vw.mib3.launcher.data.network
 import android.content.Context
 import android.util.Log
 import com.google.gson.annotations.SerializedName
+import com.vw.mib3.launcher.data.db.TrackCacheEntity
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import retrofit2.Retrofit
@@ -11,7 +12,12 @@ import retrofit2.http.GET
 import retrofit2.http.Query
 import java.io.File
 import java.security.MessageDigest
+import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 data class ItunesSearchResponse(
     @SerializedName("resultCount") val resultCount: Int = 0,
@@ -33,36 +39,64 @@ interface ItunesCatalogApi {
     suspend fun searchCatalog(
         @Query("term") term: String,
         @Query("entity") entity: String = "song",
-        @Query("limit") limit: Int = 10
+        @Query("limit") limit: Int = 15,
+        @Query("country") country: String? = null
     ): ItunesSearchResponse
 }
 
 sealed class MotionArtworkResult {
-    data class Success(val localFilePath: String) : MotionArtworkResult()
+    data class AnimatedAndStatic(
+        val motionFilePath: String,
+        val staticCoverPath: String?
+    ) : MotionArtworkResult()
+
+    data class StaticOnly(
+        val staticCoverPath: String
+    ) : MotionArtworkResult()
+
     data object Unavailable : MotionArtworkResult()
     data class TransientError(val message: String) : MotionArtworkResult()
 }
 
 /**
- * Fetches real Apple Music animated album covers (editorialVideo / motionDetailSquare)
- * and saves an optimized local square H.264 `.mp4` file in internal storage for seamless
- * offline looping in Media3/ExoPlayer.
+ * Fetches Apple Music animated album covers (editorialVideo / motionDetailSquare) AND always
+ * downloads a high-resolution 600x600 static `.jpg` fallback cover so Bluetooth, ZLink, and Radio
+ * tracks display crisp album art even when Apple Music has no animated version — persisted permanently
+ * on device for instant offline reuse.
  *
- * Verified Apple Music pipeline:
- * 1. Query iTunes Search API (song + album fallback) and rank top distinct Apple Music album URLs.
- * 2. Fetch the Apple Music album page HTML and extract `mvod.itunes.apple.com` `.m3u8` master playlists.
- * 3. Parse master `.m3u8` to select the square (1:1) `avc1` H.264 SDR variant (preferring 540..1080px).
- * 4. Parse variant `.m3u8` and read `#EXT-X-MAP:URI="...mp4"` to download the direct `.mp4` loop!
+ * Deep fuzzy matching:
+ * - Case-insensitive AND accent/diacritic-insensitive (`Normalizer.Form.NFD`, e.g. `Café` == `cafe`, `Ñ` == `n`).
+ * - Strips parenthetical noise (`(feat...)`, `(Remastered)`, `(Official Video)`, `[Deluxe]`, `- Single`).
+ * - Ignores placeholder artists (`Bluetooth Audio`, `Android Auto`, `Unknown`, etc.) and splits
+ *   `"Artist - Title"` strings if packed inside `title`.
+ * - Multi-stage search cascade (MX + Global storefronts; artist+title, artist+album, primaryArtist+title,
+ *   and title-only fallback) scored via combined token overlap + Levenshtein similarity.
  */
 class MotionArtworkFetcher(private val context: Context) {
 
     companion object {
         private const val TAG = "MotionArtworkFetcher"
         private const val ITUNES_BASE_URL = "https://itunes.apple.com/"
-        private const val CACHE_DIR_NAME = "motion_artwork"
+        private const val MOTION_CACHE_DIR = "motion_artwork"
+        private const val STATIC_CACHE_DIR = "static_artwork"
         private const val MAX_VIDEO_BYTES = 18L * 1024L * 1024L
+        private const val MAX_IMAGE_BYTES = 3L * 1024L * 1024L
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+        private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9\\s]+")
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
+        private val PAREN_NOISE_REGEX = Regex(
+            """\((?:feat\.?|ft\.?|featuring|with|con|official|audio|video|lyric|lyrics|remaster\w*|deluxe\w*|bonus\w*|explicit|clean|radio\s+edit|album\s+version|single\s+version|original\s+mix|en\s+vivo|hd|hq|4k)[^)]*\)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BRACKET_NOISE_REGEX = Regex("""\[[^\]]*]""")
+        private val TRAILING_EDITION_REGEX = Regex(
+            """\s*[-–—]\s*(?:single|ep|remaster\w*|deluxe\w*|official\s+\w+|audio|video|en\s+vivo|radio\s+edit).*$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ARTIST_SPLIT_REGEX = Regex("""\s*(?:,|&|\+|/|;|\bx\b|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bwith\b|\by\b)\s*""", RegexOption.IGNORE_CASE)
 
         private val M3U8_URL_REGEX = Regex(
             """https://mvod\.itunes\.apple\.com/[^"'\s<>\\]+\.m3u8""",
@@ -93,6 +127,13 @@ class MotionArtworkFetcher(private val context: Context) {
             .create(ItunesCatalogApi::class.java)
     }
 
+    private data class RankedCandidate(
+        val albumPageUrl: String?,
+        val artworkUrl600: String?,
+        val score: Double,
+        val label: String
+    )
+
     suspend fun fetchAndCache(
         trackKey: String,
         title: String,
@@ -102,82 +143,314 @@ class MotionArtworkFetcher(private val context: Context) {
         if (title.isBlank()) return MotionArtworkResult.Unavailable
 
         return try {
-            val candidateAlbumUrls = findCandidateAlbumUrls(title = title, artist = artist, album = album)
-            if (candidateAlbumUrls.isEmpty()) return MotionArtworkResult.Unavailable
+            // Handle Bluetooth / YouTube streams where artist is placeholder and title is "Artist - Song"
+            val effectivePair = splitPackedTitleIfNeeded(title, artist)
+            val effectiveTitle = effectivePair.first
+            val effectiveArtist = effectivePair.second
 
-            // Check top 3 distinct Apple Music album pages until we find an animated cover
-            for (albumUrl in candidateAlbumUrls.take(3)) {
+            val candidates = findRankedCandidates(
+                title = effectiveTitle,
+                artist = effectiveArtist,
+                album = album
+            )
+            if (candidates.isEmpty()) return MotionArtworkResult.Unavailable
+
+            // 1. Always download & cache the 600x600 static HD cover from the highest-scoring match
+            var savedStaticPath: String? = null
+            for (cand in candidates.take(3)) {
+                val artUrl = cand.artworkUrl600 ?: continue
+                val imgFile = downloadStaticCover(trackKey, artUrl)
+                if (imgFile != null && imgFile.exists() && imgFile.length() > 1024L) {
+                    savedStaticPath = imgFile.absolutePath
+                    Log.i(TAG, "Cached 600x600 static cover for $trackKey (${cand.label}, score=${"%.1f".format(cand.score)})")
+                    break
+                }
+            }
+
+            // 2. Check top 3 distinct Apple Music album pages for an animated `.mp4` cover
+            val albumPages = candidates.mapNotNull { it.albumPageUrl }.distinct().take(3)
+            for (albumUrl in albumPages) {
                 val mp4Url = resolveMotionMp4FromAlbumPage(albumUrl)
                 if (!mp4Url.isNullOrBlank()) {
-                    val savedFile = downloadToCache(trackKey, mp4Url)
-                    if (savedFile != null && savedFile.exists() && savedFile.length() > 4096L) {
-                        Log.i(TAG, "Cached Apple Music motion cover for $trackKey -> ${savedFile.name} (${savedFile.length()} bytes)")
-                        return MotionArtworkResult.Success(savedFile.absolutePath)
+                    val savedVideo = downloadMotionToCache(trackKey, mp4Url)
+                    if (savedVideo != null && savedVideo.exists() && savedVideo.length() > 4096L) {
+                        Log.i(TAG, "Cached Apple Music motion cover for $trackKey -> ${savedVideo.name} (${savedVideo.length()} bytes)")
+                        return MotionArtworkResult.AnimatedAndStatic(
+                            motionFilePath = savedVideo.absolutePath,
+                            staticCoverPath = savedStaticPath
+                        )
                     }
                 }
             }
-            MotionArtworkResult.Unavailable
+
+            // 3. Fallback: no animated cover exists on Apple Music -> return cached static HD cover!
+            if (!savedStaticPath.isNullOrBlank()) {
+                MotionArtworkResult.StaticOnly(savedStaticPath)
+            } else {
+                MotionArtworkResult.Unavailable
+            }
         } catch (e: java.io.IOException) {
-            Log.w(TAG, "Network error fetching Apple Music motion cover for $trackKey: ${e.message}")
+            Log.w(TAG, "Network error fetching artwork for $trackKey: ${e.message}")
             MotionArtworkResult.TransientError(e.message ?: "Network error")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed fetching Apple Music motion cover for $trackKey", e)
+            Log.w(TAG, "Failed fetching artwork for $trackKey", e)
             MotionArtworkResult.Unavailable
         }
     }
 
-    private suspend fun findCandidateAlbumUrls(
+    private fun splitPackedTitleIfNeeded(title: String, artist: String): Pair<String, String> {
+        val artistIsReal = !TrackCacheEntity.isPlaceholderArtist(artist)
+        if (artistIsReal) return title.trim() to artist.trim()
+
+        val seps = listOf(" - ", " – ", " — ", " | ")
+        for (sep in seps) {
+            val idx = title.indexOf(sep)
+            if (idx in 2..(title.length - sep.length - 2)) {
+                val left = title.substring(0, idx).trim()
+                val right = title.substring(idx + sep.length).trim()
+                if (left.length >= 2 && right.length >= 2) {
+                    return right to left
+                }
+            }
+        }
+        return title.trim() to ""
+    }
+
+    private suspend fun findRankedCandidates(
         title: String,
         artist: String,
         album: String
-    ): List<String> {
-        val cleanTitle = cleanTrackString(title)
-        val cleanArtist = cleanTrackString(artist)
-        val cleanAlbum = cleanTrackString(album)
+    ): List<RankedCandidate> {
+        val cleanTitle = cleanQueryText(title)
+        val cleanArtist = if (TrackCacheEntity.isPlaceholderArtist(artist)) "" else cleanQueryText(artist)
+        val cleanAlbum = cleanQueryText(album)
+
+        val normTitle = normalizeFuzzy(cleanTitle)
+        val normArtist = normalizeFuzzy(cleanArtist)
+        val normAlbum = normalizeFuzzy(cleanAlbum)
+        if (normTitle.isBlank() && normAlbum.isBlank()) return emptyList()
 
         val rawResults = mutableListOf<ItunesTrackResult>()
 
-        // 1. Search by artist + title
-        val songQuery = listOf(cleanArtist, cleanTitle).filter { it.isNotBlank() }.joinToString(" ")
-        if (songQuery.isNotBlank()) {
-            rawResults += itunesApi.searchCatalog(term = songQuery, entity = "song", limit = 10).results
-        }
-
-        // 2. Also search by artist + album if album metadata is present
-        if (cleanAlbum.isNotBlank() && !cleanAlbum.equals(cleanTitle, ignoreCase = true)) {
-            val albumQuery = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
-            rawResults += itunesApi.searchCatalog(term = albumQuery, entity = "album", limit = 5).results
-        }
-
-        if (rawResults.isEmpty()) return emptyList()
-
-        val normTitle = cleanTitle.lowercase()
-        val normArtist = cleanArtist.lowercase()
-        val normAlbum = cleanAlbum.lowercase()
-        val titleWantsRemix = normTitle.contains("remix")
-
-        val scored = rawResults
-            .filter { !it.collectionViewUrl.isNullOrBlank() }
-            .map { item ->
-                val itemTitle = item.trackName?.lowercase().orEmpty()
-                val itemArtist = item.artistName?.lowercase().orEmpty()
-                val itemAlbum = item.collectionName?.lowercase().orEmpty()
-                var score = 0
-                if (normArtist.isNotBlank() && itemArtist.contains(normArtist)) score += 30
-                if (normTitle.isNotBlank() && itemTitle.contains(normTitle)) score += 25
-                if (normAlbum.isNotBlank() && itemAlbum.contains(normAlbum)) score += 40
-                if (!titleWantsRemix && (itemTitle.contains("remix") || itemAlbum.contains("remix") || itemAlbum.contains("karaoke") || itemAlbum.contains("tribute"))) {
-                    score -= 35
-                }
-                // Strip ?i=... track parameter so Apple Music serves the full album page with motion cover
-                val cleanUrl = item.collectionViewUrl!!.substringBefore("?")
-                cleanUrl to score
+        // Stage 1: Artist + Title (MX storefront first for Latin/Spanish catalog accuracy, plus global if sparse)
+        if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
+            val songQuery = "$cleanArtist $cleanTitle"
+            val mxSongs = safeSearch(songQuery, entity = "song", limit = 15, country = "MX")
+            rawResults += mxSongs
+            if (mxSongs.size < 4) {
+                rawResults += safeSearch(songQuery, entity = "song", limit = 15, country = null)
             }
-            .sortedByDescending { it.second }
-            .map { it.first }
-            .distinct()
 
-        return scored
+            // If multi-artist ("Artist A, Artist B"), also search with primary artist only
+            val primaryArtist = cleanArtist.split(ARTIST_SPLIT_REGEX).firstOrNull()?.trim().orEmpty()
+            if (primaryArtist.isNotBlank() && !primaryArtist.equals(cleanArtist, ignoreCase = true)) {
+                rawResults += safeSearch("$primaryArtist $cleanTitle", entity = "song", limit = 12, country = "MX")
+            }
+        }
+
+        // Stage 2: Artist + Album (finds exact album motion covers & deluxe editions)
+        if (cleanAlbum.isNotBlank() && !normalizeFuzzy(cleanAlbum).equals(normTitle)) {
+            val albumQuery = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
+            rawResults += safeSearch(albumQuery, entity = "album", limit = 10, country = "MX")
+        }
+
+        // Evaluate preliminary best score; if weak or no results (e.g. misspelled artist or Bluetooth without artist),
+        // run Stage 3 fuzzy fallback using title-only and accent-stripped queries!
+        val prelimBest = scoreResults(rawResults, normTitle, normArtist, normAlbum).firstOrNull()?.score ?: 0.0
+        if (rawResults.isEmpty() || prelimBest < 45.0) {
+            if (cleanTitle.isNotBlank()) {
+                val mxTitle = safeSearch(cleanTitle, entity = "song", limit = 15, country = "MX")
+                rawResults += mxTitle
+                if (mxTitle.size < 5) {
+                    rawResults += safeSearch(cleanTitle, entity = "song", limit = 15, country = null)
+                }
+            }
+            // Also try pure ASCII accent-stripped query if original had accents or symbols
+            val asciiQuery = listOf(normArtist, normTitle).filter { it.isNotBlank() }.joinToString(" ")
+            if (asciiQuery.isNotBlank() && asciiQuery != "$cleanArtist $cleanTitle".lowercase(Locale.ROOT)) {
+                rawResults += safeSearch(asciiQuery, entity = "song", limit = 12, country = null)
+            }
+        }
+
+        val ranked = scoreResults(rawResults, normTitle, normArtist, normAlbum)
+        if (ranked.isEmpty()) return emptyList()
+
+        // Require a reasonable similarity floor so completely unrelated tracks are rejected
+        val minScore = if (normArtist.isNotBlank()) 22.0 else 30.0
+        val accepted = ranked.filter { it.score >= minScore }
+        return if (accepted.isNotEmpty()) accepted else ranked.take(1).filter { it.score >= 16.0 }
+    }
+
+    private suspend fun safeSearch(
+        term: String,
+        entity: String,
+        limit: Int,
+        country: String?
+    ): List<ItunesTrackResult> {
+        return try {
+            itunesApi.searchCatalog(term = term, entity = entity, limit = limit, country = country).results
+        } catch (e: java.io.IOException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun scoreResults(
+        rawResults: List<ItunesTrackResult>,
+        normTitle: String,
+        normArtist: String,
+        normAlbum: String
+    ): List<RankedCandidate> {
+        val queryWantsRemix = normTitle.contains("remix")
+        val queryWantsLive = normTitle.contains("live") || normTitle.contains("en vivo")
+        val queryWantsAcoustic = normTitle.contains("acoustic") || normTitle.contains("acustico")
+        val queryWantsKaraoke = normTitle.contains("karaoke") || normTitle.contains("instrumental")
+
+        val queryArtistParts = normArtist.split(ARTIST_SPLIT_REGEX).map { it.trim() }.filter { it.length >= 2 }
+
+        val bestByAlbum = LinkedHashMap<String, RankedCandidate>()
+
+        for (item in rawResults) {
+            val cleanAlbumUrl = item.collectionViewUrl?.substringBefore("?")?.takeIf { it.isNotBlank() }
+            val artUrl600 = upgradeArtworkUrl(item.artworkUrl100)
+            if (cleanAlbumUrl == null && artUrl600 == null) continue
+
+            val itemTitle = normalizeFuzzy(cleanQueryText(item.trackName.orEmpty()))
+            val itemArtist = normalizeFuzzy(cleanQueryText(item.artistName.orEmpty()))
+            val itemAlbum = normalizeFuzzy(cleanQueryText(item.collectionName.orEmpty()))
+
+            var score = 0.0
+
+            // 1. Title fuzzy similarity (up to +55)
+            if (normTitle.isNotBlank() && itemTitle.isNotBlank()) {
+                score += fuzzySimilarity(normTitle, itemTitle) * 55.0
+            } else if (normTitle.isNotBlank() && itemAlbum.isNotBlank()) {
+                // Album entity result has no trackName; compare against collectionName
+                score += fuzzySimilarity(normTitle, itemAlbum) * 35.0
+            }
+
+            // 2. Artist fuzzy similarity (up to +45) — checks full string AND individual co-artists
+            if (normArtist.isNotBlank() && itemArtist.isNotBlank()) {
+                var bestArtistSim = fuzzySimilarity(normArtist, itemArtist)
+                val itemArtistParts = itemArtist.split(ARTIST_SPLIT_REGEX).map { it.trim() }.filter { it.length >= 2 }
+                for (qPart in queryArtistParts) {
+                    bestArtistSim = max(bestArtistSim, fuzzySimilarity(qPart, itemArtist) * 0.96)
+                    for (iPart in itemArtistParts) {
+                        bestArtistSim = max(bestArtistSim, fuzzySimilarity(qPart, iPart) * 0.95)
+                    }
+                }
+                score += bestArtistSim * 45.0
+            }
+
+            // 3. Album fuzzy similarity (up to +30)
+            if (normAlbum.isNotBlank() && itemAlbum.isNotBlank()) {
+                score += fuzzySimilarity(normAlbum, itemAlbum) * 30.0
+            }
+
+            // 4. Penalize unwanted karaoke/tribute/cover/remix mismatches
+            val fullItemBlob = "$itemTitle $itemAlbum $itemArtist"
+            if (!queryWantsKaraoke && (fullItemBlob.contains("karaoke") || fullItemBlob.contains("tribute") ||
+                    fullItemBlob.contains("lullaby") || fullItemBlob.contains("ringtone") ||
+                    fullItemBlob.contains("8 bit") || fullItemBlob.contains("made famous"))
+            ) {
+                score -= 40.0
+            }
+            if (!queryWantsRemix && (itemTitle.contains("remix") || itemAlbum.contains("remix"))) {
+                score -= 18.0
+            }
+            if (!queryWantsLive && (itemTitle.contains("live") || itemTitle.contains("en vivo"))) {
+                score -= 10.0
+            }
+            if (!queryWantsAcoustic && (itemTitle.contains("acoustic") || itemTitle.contains("acustico"))) {
+                score -= 8.0
+            }
+
+            val dedupKey = cleanAlbumUrl ?: artUrl600 ?: continue
+            val candidate = RankedCandidate(
+                albumPageUrl = cleanAlbumUrl,
+                artworkUrl600 = artUrl600,
+                score = score,
+                label = "${item.artistName.orEmpty()} - ${item.trackName ?: item.collectionName.orEmpty()}"
+            )
+            val prev = bestByAlbum[dedupKey]
+            if (prev == null || candidate.score > prev.score) {
+                bestByAlbum[dedupKey] = candidate
+            }
+        }
+
+        return bestByAlbum.values.sortedByDescending { it.score }
+    }
+
+    /**
+     * Combined accent/case-insensitive similarity in `[0.0, 1.0]`:
+     * Exact match = 1.0, strong substring = 0.88+, token overlap + Levenshtein distance for spelling diffs.
+     */
+    private fun fuzzySimilarity(a: String, b: String): Double {
+        if (a.isBlank() || b.isBlank()) return 0.0
+        if (a == b) return 1.0
+
+        val minLen = min(a.length, b.length)
+        val maxLen = max(a.length, b.length)
+        if (minLen >= 3 && (a.contains(b) || b.contains(a))) {
+            val lengthRatio = minLen.toDouble() / maxLen.toDouble()
+            return 0.78 + (0.20 * lengthRatio)
+        }
+
+        val tokensA = a.split(' ').filter { it.isNotBlank() }.toSet()
+        val tokensB = b.split(' ').filter { it.isNotBlank() }.toSet()
+        val tokenScore = if (tokensA.isNotEmpty() && tokensB.isNotEmpty()) {
+            var matched = 0.0
+            for (ta in tokensA) {
+                if (ta in tokensB) {
+                    matched += 1.0
+                } else {
+                    // Allow near-identical tokens (e.g. typo or plural)
+                    val bestTok = tokensB.maxOf { tb -> levenshteinSimilarity(ta, tb) }
+                    if (bestTok >= 0.78) matched += bestTok
+                }
+            }
+            val recall = matched / tokensA.size.toDouble()
+            val precision = matched / tokensB.size.toDouble()
+            if (recall + precision > 0.0) (2.0 * recall * precision) / (recall + precision) else 0.0
+        } else {
+            0.0
+        }
+
+        val editScore = levenshteinSimilarity(a, b)
+        return max(tokenScore, editScore)
+    }
+
+    private fun levenshteinSimilarity(s1: String, s2: String): Double {
+        if (s1 == s2) return 1.0
+        val len1 = s1.length
+        val len2 = s2.length
+        val maxLen = max(len1, len2)
+        if (maxLen == 0) return 1.0
+        if (abs(len1 - len2) > maxLen * 0.7) return 0.0
+
+        var prev = IntArray(len2 + 1) { it }
+        var curr = IntArray(len2 + 1)
+        for (i in 1..len1) {
+            curr[0] = i
+            val c1 = s1[i - 1]
+            for (j in 1..len2) {
+                val cost = if (c1 == s2[j - 1]) 0 else 1
+                curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return (1.0 - prev[len2].toDouble() / maxLen.toDouble()).coerceIn(0.0, 1.0)
+    }
+
+    private fun upgradeArtworkUrl(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return raw
+            .replace("100x100bb", "600x600bb")
+            .replace("60x60bb", "600x600bb")
+            .replace("30x30bb", "600x600bb")
     }
 
     private fun resolveMotionMp4FromAlbumPage(albumPageUrl: String): String? {
@@ -190,7 +463,6 @@ class MotionArtworkFetcher(private val context: Context) {
             .toList()
 
         if (masterPlaylists.isNotEmpty()) {
-            // Inspect all master playlists on the album page; prefer a 1:1 square H.264 stream
             var fallbackVariantUrl: String? = null
             for (masterUrl in masterPlaylists) {
                 val selection = selectBestVariantFromMaster(masterUrl) ?: continue
@@ -207,7 +479,6 @@ class MotionArtworkFetcher(private val context: Context) {
             }
         }
 
-        // Fallback if a direct MP4 link appears in page metadata
         return DIRECT_MP4_REGEX.find(unescaped)?.value
     }
 
@@ -230,25 +501,23 @@ class MotionArtworkFetcher(private val context: Context) {
             val uriLine = lines[i + 1]
             if (uriLine.isBlank() || uriLine.startsWith("#")) continue
 
-            // Prefer H.264 (avc1) SDR for universal hardware decoding on Topway TS10 Android 10
             val isAvc = line.contains("avc1", ignoreCase = true)
             if (!isAvc) continue
 
             val resMatch = RESOLUTION_REGEX.find(line)
             val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
-            val isSquare = w > 0 && h > 0 && kotlin.math.abs(w - h) <= 16
+            val isSquare = w > 0 && h > 0 && abs(w - h) <= 16
             val fullUri = if (uriLine.startsWith("http")) uriLine else base + uriLine
             candidates += VariantSelection(variantUrl = fullUri, isSquare = isSquare, width = w)
         }
 
         if (candidates.isEmpty()) return null
 
-        // Prefer square 1:1 streams around 640..960px (crisp on 1280x800, ~2–4 MB)
         return candidates
             .sortedWith(
                 compareByDescending<VariantSelection> { it.isSquare }
-                    .thenBy { kotlin.math.abs(it.width - 768) }
+                    .thenBy { abs(it.width - 768) }
             )
             .firstOrNull()
     }
@@ -257,7 +526,6 @@ class MotionArtworkFetcher(private val context: Context) {
         val body = httpGetString(variantUrl) ?: return null
         val base = variantUrl.substringBeforeLast("/") + "/"
 
-        // Apple Music VOD HLS playlists use #EXT-X-MAP:URI="...-.mp4" pointing to the complete single MP4 file
         for (line in body.lines()) {
             val trimmed = line.trim()
             if (trimmed.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
@@ -268,7 +536,6 @@ class MotionArtworkFetcher(private val context: Context) {
             }
         }
 
-        // Secondary check: non-comment .mp4 line
         val directSegment = body.lines()
             .map { it.trim() }
             .firstOrNull { !it.startsWith("#") && it.endsWith(".mp4", ignoreCase = true) }
@@ -289,8 +556,46 @@ class MotionArtworkFetcher(private val context: Context) {
         }
     }
 
-    private fun downloadToCache(trackKey: String, mp4Url: String): File? {
-        val cacheDir = File(context.filesDir, CACHE_DIR_NAME).apply { mkdirs() }
+    private fun downloadStaticCover(trackKey: String, imageUrl: String): File? {
+        val cacheDir = File(context.filesDir, STATIC_CACHE_DIR).apply { mkdirs() }
+        val fileName = "${sha256Short(trackKey)}.jpg"
+        val finalFile = File(cacheDir, fileName)
+        if (finalFile.exists() && finalFile.length() > 1024L) return finalFile
+        val tempFile = File(cacheDir, "$fileName.tmp")
+
+        val request = Request.Builder()
+            .url(imageUrl)
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+
+        okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val contentLength = response.body?.contentLength() ?: -1L
+            if (contentLength > MAX_IMAGE_BYTES) return null
+
+            val bodyStream = response.body?.byteStream() ?: return null
+            tempFile.outputStream().use { out ->
+                val buffer = ByteArray(8 * 1024)
+                var totalRead = 0L
+                while (true) {
+                    val read = bodyStream.read(buffer)
+                    if (read == -1) break
+                    totalRead += read
+                    if (totalRead > MAX_IMAGE_BYTES) {
+                        tempFile.delete()
+                        return null
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
+        }
+
+        if (finalFile.exists()) finalFile.delete()
+        return if (tempFile.renameTo(finalFile)) finalFile else null
+    }
+
+    private fun downloadMotionToCache(trackKey: String, mp4Url: String): File? {
+        val cacheDir = File(context.filesDir, MOTION_CACHE_DIR).apply { mkdirs() }
         val fileName = "${sha256Short(trackKey)}.mp4"
         val finalFile = File(cacheDir, fileName)
         val tempFile = File(cacheDir, "$fileName.tmp")
@@ -329,10 +634,22 @@ class MotionArtworkFetcher(private val context: Context) {
         return if (tempFile.renameTo(finalFile)) finalFile else null
     }
 
-    private fun cleanTrackString(raw: String): String {
+    private fun cleanQueryText(raw: String): String {
         return raw
-            .replace(Regex("""\((?:feat\.|ft\.|with)[^)]*\)""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\[[^\]]*]"""), "")
+            .let { PAREN_NOISE_REGEX.replace(it, " ") }
+            .let { BRACKET_NOISE_REGEX.replace(it, " ") }
+            .let { TRAILING_EDITION_REGEX.replace(it, "") }
+            .let { MULTI_SPACE_REGEX.replace(it, " ") }
+            .trim()
+    }
+
+    private fun normalizeFuzzy(raw: String): String {
+        if (raw.isBlank()) return ""
+        val nfd = Normalizer.normalize(raw, Normalizer.Form.NFD)
+        return DIACRITICS_REGEX.replace(nfd, "")
+            .lowercase(Locale.ROOT)
+            .let { NON_ALNUM_REGEX.replace(it, " ") }
+            .let { MULTI_SPACE_REGEX.replace(it, " ") }
             .trim()
     }
 

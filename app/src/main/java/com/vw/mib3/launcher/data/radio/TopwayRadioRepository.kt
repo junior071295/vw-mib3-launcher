@@ -9,7 +9,6 @@ import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
-import android.util.Log
 import com.vw.mib3.launcher.data.db.RadioCacheStatus
 import com.vw.mib3.launcher.data.db.RadioStationCacheDao
 import com.vw.mib3.launcher.data.db.RadioStationCacheEntity
@@ -39,20 +38,24 @@ import java.util.Locale
 /**
  * Native Topway TS10 FM/AM Radio + RDS controller and offline artwork/logo cache engine.
  *
- * Protocol decoded directly from factory `com.tw.radio.apk` (`RadioModel` / `TWUtil`) &
- * `com.tw.service.xt.apk` (`ITWCommandAidl`):
- * - Opens `TWUtil` channels `[0x0109, 0x010a, 0x0301, 0x0401, 0x0402, 0x0404, 0x0405, 0x0406, 0x9e00, 0x9e01]`
- * - Receives:
- *     * `0x0402` -> `arg2` = frequency (10kHz for FM e.g. 9810 = 98.1 MHz; kHz for AM),
- *                   `arg1 & 0xFF` = band/preset slot, `(arg1 >> 16) & 0xFFFF` = RDS PI
- *     * `0x0405` -> `obj as String` = RDS PS (station name)
- *     * `0x0406` -> `obj as String` or `arg2` = RDS RT (RadioText / current song)
- *     * `0x0301` -> `arg1` = Topway hardware audio source (`1` = Radio, `2` = BT/Media, etc.)
- * - Offline-first RDS Artwork & Logo Cache:
- *     * If RDS contains `"Artist - Song"` -> runs through the Apple Music animated cover pipeline
- *       (`TrackCacheDao` + `MotionArtworkFetcher`) and caches `.mp4` locally for offline reuse!
- *     * For the station itself (PS name / frequency) -> fetches & caches station logo permanently in
- *       `RadioStationCacheDao` + `filesDir/radio_logos/` (auto-syncs all `PENDING` stations on Wi-Fi!).
+ * Exact protocol verified directly from factory `com.tw.radio.apk` (`com.eckom.xtlibrary.b.h.b.e`):
+ * - Opens `TWUtil(1)` with 13-channel table (`0x0109..0x9e01`).
+ * - Startup / refresh query sequence (`a.run()`):
+ *     * `write(0x0301, 0xFF)` -> current audio source
+ *     * `write(0x0406, 0)`    -> request RDS RadioText
+ *     * `write(0x0401, 0xFF)` -> request current band, live tuned frequency, RDS PS & preset!
+ *     * `write(0x0404, 0xFF)` -> request RDS flags
+ * - Incoming `0x0401` (`e.a(Message)`):
+ *     * `arg1 == 1` -> `arg2` = current band (`0 = FM1`, `1 = FM2`, `2 = AM`)
+ *     * `arg1 == 2` -> `arg2` = CURRENT LIVE FREQUENCY (`Yh.cj`), `obj as String` = RDS PS (`Yh.kj`)!
+ *     * `arg1 == 3` -> `arg2` = stereo/DX status
+ *     * `arg1 == 4` -> `arg2` = active preset index
+ * - Direct Hardware Commands:
+ *     * Activate audio: `write(0x9e11, 0xc0, 0x01)` + `write(0x9e00, 1)`
+ *     * Seek Next (`dc`): `write(0x0401, 2, 1)` | Seek Prev (`cc`): `write(0x0401, 2, 0)`
+ *     * Step Up (`ac`):   `write(0x0401, 1, 1)` | Step Down (`_b`): `write(0x0401, 1, 0)`
+ *     * Band Switch (`sa`): `write(0x0401, 5, bandIdx)` where `bandIdx in 0..2` (`0=FM1, 1=FM2, 2=AM`)
+ *     * Direct Freq (`ta`): `write(0x0402, 0xFF, freqRaw)`
  */
 class TopwayRadioRepository(
     private val context: Context,
@@ -99,21 +102,22 @@ class TopwayRadioRepository(
 
     private var logoObserverJob: Job? = null
     private var rdsTrackObserverJob: Job? = null
-    private var wifiLogoSyncJob: Job? = null
-    private var isWifiCallbackRegistered = false
+    private var logoSyncJob: Job? = null
+    private var isNetworkCallbackRegistered = false
     private var radioPacketCount = 0
     private var lastSourceCode = -1
+    private var lastRaw401 = "-"
+    private var receivedLiveFreq401 = false
+    private var currentBandIndex = 0 // 0=FM1, 1=FM2, 2=AM
 
-    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+    private val internetCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            syncPendingRadioLogosIfWifi()
+            syncPendingRadioLogosIfOnline()
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            ) {
-                syncPendingRadioLogosIfWifi()
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                syncPendingRadioLogosIfOnline()
             }
         }
     }
@@ -128,57 +132,79 @@ class TopwayRadioRepository(
                     updateDebug()
                 }
 
+                MSG_RADIO_STATE -> {
+                    radioPacketCount++
+                    lastRaw401 = "(a1=${msg.arg1},a2=${msg.arg2})"
+                    when (msg.arg1) {
+                        1 -> {
+                            // Band index from MCU (verified in e.a(Message): 0=FM1, 1=FM2, 2=AM)
+                            currentBandIndex = msg.arg2.coerceIn(0, 2)
+                            val isAm = (currentBandIndex == 2)
+                            val bandLabel = when (currentBandIndex) {
+                                1 -> "FM2"
+                                2 -> "AM1"
+                                else -> "FM1"
+                            }
+                            _radioState.update {
+                                it.copy(
+                                    isHardwareConnected = true,
+                                    isAmBand = isAm,
+                                    band = bandLabel
+                                )
+                            }
+                        }
+
+                        2 -> {
+                            // LIVE TUNED FREQUENCY (arg2) + LIVE RDS PS NAME (obj as String)!
+                            val rawFreq = msg.arg2
+                            val psFromMsg = (msg.obj as? String)?.trim().orEmpty()
+                            if (rawFreq > 0) {
+                                receivedLiveFreq401 = true
+                                applyLiveFrequencyFromHardware(rawFreq, psFromMsg)
+                            } else if (psFromMsg.isNotBlank()) {
+                                applyRdsPsName(psFromMsg)
+                            }
+                        }
+
+                        4 -> {
+                            // Active preset index from MCU
+                            val slot = msg.arg2
+                            _radioState.update {
+                                it.copy(
+                                    isHardwareConnected = true,
+                                    activePresetSlot = if (slot in it.presets.indices) slot else it.activePresetSlot
+                                )
+                            }
+                        }
+
+                        else -> {
+                            _radioState.update { it.copy(isHardwareConnected = true) }
+                        }
+                    }
+                    updateDebug()
+                }
+
                 MSG_RADIO_FREQ -> {
                     radioPacketCount++
-                    val freq = msg.arg2
-                    val slotOrBand = msg.arg1 and 0xFF
+                    val rawFreq = msg.arg2
+                    val slotOrFlag = msg.arg1 and 0xFF
                     val piCode = (msg.arg1 ushr 16) and 0xFFFF
-                    if (freq > 0) {
-                        val isAm = freq in RadioState.AM_MIN_KHZ..RadioState.AM_MAX_KHZ
-                        val bandLabel = when {
-                            isAm -> if (slotOrBand >= 24) "AM2" else "AM1"
-                            slotOrBand in 0..5 -> "FM1"
-                            slotOrBand in 6..11 -> "FM2"
-                            slotOrBand in 12..17 -> "FM3"
-                            else -> if (_radioState.value.isAmBand) "FM1" else _radioState.value.band
-                        }
-                        val prevFreq = _radioState.value.frequencyRaw
-                        val freqChanged = prevFreq != freq
-                        val matchingPreset = _radioState.value.presets.indexOfFirst { it.frequencyRaw == freq }
-                        _radioState.update { cur ->
-                            cur.copy(
-                                isHardwareConnected = true,
-                                frequencyRaw = freq,
-                                isAmBand = isAm,
-                                band = bandLabel,
-                                rdsPiHex = if (piCode > 0) "%04X".format(piCode) else cur.rdsPiHex,
-                                rdsPsName = if (freqChanged) "" else cur.rdsPsName,
-                                rdsRadioText = if (freqChanged) "" else cur.rdsRadioText,
-                                rdsSongTitle = if (freqChanged) "" else cur.rdsSongTitle,
-                                rdsSongArtist = if (freqChanged) "" else cur.rdsSongArtist,
-                                animatedArtworkPath = if (freqChanged) null else cur.animatedArtworkPath,
-                                activePresetSlot = matchingPreset
-                            )
-                        }
-                        if (freqChanged) {
-                            resolveStationLogoForCurrent(bandLabel, freq, "")
-                        }
-                        updateDebug()
+                    if (piCode > 0) {
+                        _radioState.update { it.copy(isHardwareConnected = true, rdsPiHex = "%04X".format(piCode)) }
                     }
+                    // 0x0402 delivers preset-table dumps (arg1 = 0..17) AND direct-tune replies (arg1 = 0xFF).
+                    // Only treat as live frequency if arg1 == 0xFF OR before any 0x0401(arg1=2) has arrived.
+                    if (rawFreq > 0 && (slotOrFlag == 0xFF || !receivedLiveFreq401)) {
+                        applyLiveFrequencyFromHardware(rawFreq, "")
+                    }
+                    updateDebug()
                 }
 
                 MSG_RADIO_RDS_PS -> {
                     radioPacketCount++
                     val ps = (msg.obj as? String)?.trim().orEmpty()
                     if (ps.isNotBlank()) {
-                        val cur = _radioState.value
-                        val changed = cur.rdsPsName != ps
-                        _radioState.update { it.copy(isHardwareConnected = true, rdsPsName = ps) }
-                        if (changed) {
-                            updatePresetLabelIfMatched(cur.frequencyRaw, ps)
-                            resolveStationLogoForCurrent(cur.band, cur.frequencyRaw, ps)
-                            checkRdsForSongMetadata(ps, cur.rdsRadioText)
-                        }
+                        applyRdsPsName(ps)
                         updateDebug()
                     }
                 }
@@ -199,46 +225,111 @@ class TopwayRadioRepository(
                         updateDebug()
                     }
                 }
-
-                MSG_RADIO_STATE -> {
-                    radioPacketCount++
-                    _radioState.update { it.copy(isHardwareConnected = true) }
-                    updateDebug()
-                }
             }
         }
     }
 
+    private fun normalizeHardwareFrequency(rawFreq: Int): Pair<Int, Boolean> {
+        val isAm = when {
+            rawFreq in RadioState.AM_MIN_KHZ..RadioState.AM_MAX_KHZ -> true
+            rawFreq >= 6000 -> false
+            else -> (currentBandIndex == 2)
+        }
+        val normalized = if (!isAm && rawFreq >= 60000) rawFreq / 10 else rawFreq
+        return normalized to isAm
+    }
+
+    private fun applyLiveFrequencyFromHardware(rawFreq: Int, rdsPsInline: String) {
+        val (freq, isAm) = normalizeHardwareFrequency(rawFreq)
+        val bandLabel = when {
+            isAm -> "AM1"
+            currentBandIndex == 1 -> "FM2"
+            else -> "FM1"
+        }
+        val prev = _radioState.value
+        val freqChanged = prev.frequencyRaw != freq || prev.isAmBand != isAm
+        val matchingPreset = prev.presets.indexOfFirst { it.frequencyRaw == freq }
+        val newPs = when {
+            rdsPsInline.isNotBlank() -> rdsPsInline
+            freqChanged -> ""
+            else -> prev.rdsPsName
+        }
+
+        _radioState.update { cur ->
+            cur.copy(
+                isHardwareConnected = true,
+                frequencyRaw = freq,
+                isAmBand = isAm,
+                band = bandLabel,
+                rdsPsName = newPs,
+                rdsRadioText = if (freqChanged) "" else cur.rdsRadioText,
+                rdsSongTitle = if (freqChanged) "" else cur.rdsSongTitle,
+                rdsSongArtist = if (freqChanged) "" else cur.rdsSongArtist,
+                animatedArtworkPath = if (freqChanged) null else cur.animatedArtworkPath,
+                activePresetSlot = matchingPreset
+            )
+        }
+
+        if (freqChanged) {
+            resolveStationLogoForCurrent(bandLabel, freq, newPs)
+        } else if (rdsPsInline.isNotBlank() && rdsPsInline != prev.rdsPsName) {
+            updatePresetLabelIfMatched(freq, rdsPsInline)
+            resolveStationLogoForCurrent(bandLabel, freq, rdsPsInline)
+            checkRdsForSongMetadata(rdsPsInline, _radioState.value.rdsRadioText)
+        }
+    }
+
+    private fun applyRdsPsName(ps: String) {
+        val cur = _radioState.value
+        val changed = cur.rdsPsName != ps
+        _radioState.update { it.copy(isHardwareConnected = true, rdsPsName = ps) }
+        if (changed) {
+            updatePresetLabelIfMatched(cur.frequencyRaw, ps)
+            resolveStationLogoForCurrent(cur.band, cur.frequencyRaw, ps)
+            checkRdsForSongMetadata(ps, cur.rdsRadioText)
+        }
+    }
+
+    /** Exact status query sequence from `com.eckom.xtlibrary.b.h.b.a.run()` (`write(0x0401, 0xFF)`). */
+    private fun queryRadioHardwareStatus() {
+        if (!twUtil.isOpened) return
+        twUtil.write(MSG_SOURCE, 0xFF)
+        twUtil.write(MSG_RADIO_RDS_RT, 0)
+        twUtil.write(MSG_RADIO_STATE, 0xFF)
+        twUtil.write(MSG_RADIO_RDS_FLAG, 0xFF)
+    }
+
     fun start() {
-        registerWifiCallback()
+        registerInternetCallback()
         if (!twUtil.isOpened) {
             // Exact constructor TWUtil(1) verified in com.eckom.xtlibrary.b.h.d.b.<clinit>
             val opened = twUtil.open(RADIO_CHANNELS, moduleId = RADIO_TW_MODULE_ID)
             if (opened) {
                 twUtil.addHandler(HANDLER_NAME, radioHandler)
                 _radioState.update { it.copy(isHardwareConnected = true) }
-                twUtil.write(MSG_RADIO_STATE, 0, 0)
+                queryRadioHardwareStatus()
+                radioHandler.postDelayed({ queryRadioHardwareStatus() }, 350L)
             }
         }
         updateDebug()
-        if (isOnWifiNow()) {
-            syncPendingRadioLogosIfWifi()
+        if (hasInternetNow()) {
+            syncPendingRadioLogosIfOnline()
         }
     }
 
     fun stop() {
-        if (isWifiCallbackRegistered) {
-            runCatching { connectivityManager?.unregisterNetworkCallback(wifiCallback) }
-            isWifiCallbackRegistered = false
+        if (isNetworkCallbackRegistered) {
+            runCatching { connectivityManager?.unregisterNetworkCallback(internetCallback) }
+            isNetworkCallbackRegistered = false
         }
         twUtil.close(HANDLER_NAME)
     }
 
     /**
-     * Exact hardware Radio activation sequence verified from com.tw.radio RadioModel.onResume():
-     * 1) TWUtil(1).write(0x9e11, 0xc0, 0x01) -> switches Topway DSP/MCU audio source to Radio tuner!
-     * 2) TWUtil(1).write(0x9e00, 1)          -> marks Radio UI/service active on MCU!
-     * 3) TWUtil(1).write(0x0401, 0, 0)       -> requests current frequency, band & RDS!
+     * Exact hardware Radio activation sequence verified from `com.tw.radio`:
+     * 1) `TWUtil(1).write(0x9e11, 0xc0, 0x01)` -> switches Topway DSP/MCU audio source to Radio tuner!
+     * 2) `TWUtil(1).write(0x9e00, 1)`          -> marks Radio service active on MCU (`ca(1)`)!
+     * 3) `TWUtil(1).write(0x0401, 0xFF)`       -> requests current live frequency, band & RDS!
      */
     fun activateRadioSource() {
         if (!twUtil.isOpened) start()
@@ -246,14 +337,12 @@ class TopwayRadioRepository(
         if (twUtil.isOpened) {
             twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
             twUtil.write(MSG_RADIO_SERVICE, 1)
-            twUtil.write(MSG_RADIO_STATE, 0, 0)
-            radioHandler.postDelayed({
-                if (twUtil.isOpened) {
-                    twUtil.write(MSG_RADIO_STATE, 0, 0)
-                }
-            }, 220L)
+            queryRadioHardwareStatus()
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 240L)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 700L)
+        } else {
+            commandRepository.radioOpenChannel(_radioState.value.formattedFrequency)
         }
-        commandRepository.radioOpenChannel(_radioState.value.formattedFrequency)
         updateDebug()
     }
 
@@ -275,55 +364,72 @@ class TopwayRadioRepository(
         if (!twUtil.isOpened) start()
         if (twUtil.isOpened) {
             twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
+            twUtil.write(MSG_RADIO_SERVICE, 1)
+            // Exact RadioModel.dc() auto-seek up: write(0x0401, 2, 1)
             twUtil.write(MSG_RADIO_STATE, 2, 1)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 450L)
+        } else {
+            commandRepository.radioSearchNext()
+            stepFrequencyLocally(+1)
         }
-        commandRepository.radioSearchNext()
-        if (!twUtil.isOpened) stepFrequencyLocally(+1)
     }
 
     fun seekPrevious() {
         if (!twUtil.isOpened) start()
         if (twUtil.isOpened) {
             twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
+            twUtil.write(MSG_RADIO_SERVICE, 1)
+            // Exact RadioModel.cc() auto-seek down: write(0x0401, 2, 0)
             twUtil.write(MSG_RADIO_STATE, 2, 0)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 450L)
+        } else {
+            commandRepository.radioSearchPrevious()
+            stepFrequencyLocally(-1)
         }
-        commandRepository.radioSearchPrevious()
-        if (!twUtil.isOpened) stepFrequencyLocally(-1)
     }
 
     fun stepNext() {
         if (!twUtil.isOpened) start()
         if (twUtil.isOpened) {
+            twUtil.write(MSG_RADIO_SERVICE, 1)
             // Exact RadioModel.ac() step-up command: write(0x0401, 1, 1)
             twUtil.write(MSG_RADIO_STATE, 1, 1)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 160L)
         } else {
+            commandRepository.radioNext()
             tuneToFrequency(computeSteppedFrequency(+1))
         }
-        commandRepository.radioNext()
     }
 
     fun stepPrevious() {
         if (!twUtil.isOpened) start()
         if (twUtil.isOpened) {
+            twUtil.write(MSG_RADIO_SERVICE, 1)
             // Exact RadioModel._b() step-down command: write(0x0401, 1, 0)
             twUtil.write(MSG_RADIO_STATE, 1, 0)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 160L)
         } else {
+            commandRepository.radioPrevious()
             tuneToFrequency(computeSteppedFrequency(-1))
         }
-        commandRepository.radioPrevious()
     }
 
     fun toggleBand() {
         if (!twUtil.isOpened) start()
         val cur = _radioState.value
         val nextIsAm = !cur.isAmBand
+        val nextBandIdx = if (nextIsAm) 2 else 0 // Verified in e.sa(int): 0=FM1, 1=FM2, 2=AM!
         val nextBand = if (nextIsAm) "AM1" else "FM1"
         val nextFreq = if (nextIsAm) 1020 else 9810
+        currentBandIndex = nextBandIdx
         if (twUtil.isOpened) {
-            // Exact RadioModel.sa() band switch: write(0x0401, 5, bandIndex)
-            twUtil.write(MSG_RADIO_STATE, 5, if (nextIsAm) 3 else 0)
+            twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
+            twUtil.write(MSG_RADIO_SERVICE, 1)
+            twUtil.write(MSG_RADIO_STATE, 5, nextBandIdx)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 240L)
+        } else {
+            commandRepository.radioBandChange()
         }
-        commandRepository.radioBandChange()
         _radioState.update {
             it.copy(
                 isAmBand = nextIsAm,
@@ -340,6 +446,7 @@ class TopwayRadioRepository(
     }
 
     fun tuneToFrequency(freqRaw: Int) {
+        if (!twUtil.isOpened) start()
         val cur = _radioState.value
         val clamped = if (cur.isAmBand) {
             ((freqRaw / RadioState.AM_STEP_KHZ) * RadioState.AM_STEP_KHZ)
@@ -349,9 +456,14 @@ class TopwayRadioRepository(
                 .coerceIn(RadioState.FM_MIN_10KHZ, RadioState.FM_MAX_10KHZ)
         }
         if (twUtil.isOpened) {
+            twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
+            twUtil.write(MSG_RADIO_SERVICE, 1)
+            // Exact RadioModel.ta(freq): write(0x0402, 0xFF, freqRaw)
             twUtil.write(MSG_RADIO_FREQ, 0xFF, clamped)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 200L)
+        } else {
+            commandRepository.radioOpenChannel(RadioState.formatFrequency(cur.band, clamped))
         }
-        commandRepository.radioOpenChannel(RadioState.formatFrequency(cur.band, clamped))
         val matchingSlot = cur.presets.indexOfFirst { it.frequencyRaw == clamped }
         _radioState.update {
             it.copy(
@@ -378,8 +490,10 @@ class TopwayRadioRepository(
     }
 
     fun selectPreset(slot: Int) {
+        if (!twUtil.isOpened) start()
         val preset = _radioState.value.presets.getOrNull(slot) ?: return
         val isAm = preset.band.startsWith("AM", ignoreCase = true)
+        val targetBandIdx = if (isAm) 2 else 0
         _radioState.update {
             it.copy(
                 isAmBand = isAm,
@@ -394,10 +508,19 @@ class TopwayRadioRepository(
             )
         }
         if (twUtil.isOpened) {
-            twUtil.write(MSG_RADIO_FREQ, slot, preset.frequencyRaw)
+            twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
+            twUtil.write(MSG_RADIO_SERVICE, 1)
+            if (currentBandIndex != targetBandIdx) {
+                currentBandIndex = targetBandIdx
+                twUtil.write(MSG_RADIO_STATE, 5, targetBandIdx)
+            }
+            // Tune directly to the saved preset frequency using ta(freq) = write(0x0402, 0xFF, freq)
+            twUtil.write(MSG_RADIO_FREQ, 0xFF, preset.frequencyRaw)
+            radioHandler.postDelayed({ queryRadioHardwareStatus() }, 220L)
+        } else {
+            commandRepository.radioSetChannel(slot)
+            commandRepository.radioOpenChannel(preset.formattedFrequency)
         }
-        commandRepository.radioSetChannel(slot)
-        commandRepository.radioOpenChannel(preset.formattedFrequency)
         resolveStationLogoForCurrent(preset.band, preset.frequencyRaw, preset.label)
     }
 
@@ -416,16 +539,16 @@ class TopwayRadioRepository(
         persistPresets(updated)
     }
 
-    fun syncPendingRadioLogosIfWifi() {
-        if (!isOnWifiNow()) {
+    fun syncPendingRadioLogosIfOnline() {
+        if (!hasInternetNow()) {
             MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
             return
         }
-        if (wifiLogoSyncJob?.isActive == true) return
-        wifiLogoSyncJob = scope.launch {
+        if (logoSyncJob?.isActive == true) return
+        logoSyncJob = scope.launch {
             val pending = radioCacheDao.getPendingStations()
             for (entry in pending) {
-                if (!isActive || !isOnWifiNow()) break
+                if (!isActive || !hasInternetNow()) break
                 when (val outcome = logoFetcher.fetchAndCacheStationLogo(
                     stationKey = entry.stationKey,
                     stationName = entry.stationName,
@@ -448,7 +571,7 @@ class TopwayRadioRepository(
 
     /**
      * Resolves station logo strictly offline-first from Room (`RadioStationCacheEntity`) and queues
-     * `PENDING` when offline so it downloads automatically as soon as Wi-Fi connects.
+     * `PENDING` when offline so it downloads automatically as soon as internet connects.
      */
     private fun resolveStationLogoForCurrent(band: String, freqRaw: Int, rdsName: String) {
         val cleanBand = if (band.uppercase(Locale.US).startsWith("AM")) "AM" else "FM"
@@ -483,8 +606,8 @@ class TopwayRadioRepository(
                         logoLocalPath = null
                     )
                 )
-                if (isOnWifiNow()) {
-                    syncPendingRadioLogosIfWifi()
+                if (hasInternetNow()) {
+                    syncPendingRadioLogosIfOnline()
                 } else {
                     MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
                 }
@@ -505,8 +628,8 @@ class TopwayRadioRepository(
     }
 
     /**
-     * Parses RDS RadioText / PS for song info (e.g. "Coldplay - Viva La Vida", "Now: Artist / Song")
-     * and feeds it into the offline-first Apple Music Animated Cover cache!
+     * Parses RDS RadioText / PS for song info (e.g. "Coldplay - Viva La Vida") and feeds it into
+     * the offline-first Apple Music animated + static HD cover cache!
      */
     private fun checkRdsForSongMetadata(rdsPs: String, rdsRt: String) {
         val parsed = parseRdsArtistAndTitle(rdsRt) ?: parseRdsArtistAndTitle(rdsPs) ?: return
@@ -540,7 +663,8 @@ class TopwayRadioRepository(
                             artist = artist,
                             album = "",
                             status = TrackCacheStatus.PENDING,
-                            localFilePath = null
+                            localFilePath = null,
+                            staticCoverLocalPath = null
                         )
                     )
                     true
@@ -551,18 +675,40 @@ class TopwayRadioRepository(
                     _radioState.update { it.copy(animatedArtworkPath = existing.localFilePath) }
                     false
                 }
+                existing.status == TrackCacheStatus.STATIC_ONLY &&
+                    !existing.staticCoverLocalPath.isNullOrBlank() &&
+                    File(existing.staticCoverLocalPath).exists() -> {
+                    val bmp = BitmapFactory.decodeFile(existing.staticCoverLocalPath)
+                    if (bmp != null) {
+                        _radioState.update { it.copy(stationLogoBitmap = bmp) }
+                    }
+                    false
+                }
                 existing.status == TrackCacheStatus.PENDING -> true
                 else -> false
             }
 
             if (needsFetch) {
-                if (isOnWifiNow()) {
+                if (hasInternetNow()) {
                     when (val res = motionFetcher.fetchAndCache(trackKey, title, artist, "")) {
-                        is MotionArtworkResult.Success -> {
-                            trackCacheDao.updateStatus(trackKey, TrackCacheStatus.CACHED, res.localFilePath)
+                        is MotionArtworkResult.AnimatedAndStatic -> {
+                            trackCacheDao.updateArtwork(
+                                trackKey = trackKey,
+                                status = TrackCacheStatus.CACHED,
+                                localFilePath = res.motionFilePath,
+                                staticCoverLocalPath = res.staticCoverPath
+                            )
+                        }
+                        is MotionArtworkResult.StaticOnly -> {
+                            trackCacheDao.updateArtwork(
+                                trackKey = trackKey,
+                                status = TrackCacheStatus.STATIC_ONLY,
+                                localFilePath = null,
+                                staticCoverLocalPath = res.staticCoverPath
+                            )
                         }
                         is MotionArtworkResult.Unavailable -> {
-                            trackCacheDao.updateStatus(trackKey, TrackCacheStatus.UNAVAILABLE, null)
+                            trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.UNAVAILABLE, null, null)
                         }
                         is MotionArtworkResult.TransientError -> {
                             MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
@@ -576,12 +722,19 @@ class TopwayRadioRepository(
 
         rdsTrackObserverJob = scope.launch {
             trackCacheDao.observeByKey(trackKey).collect { entry ->
-                val path = entry?.localFilePath
-                val ok = entry?.status == TrackCacheStatus.CACHED &&
-                    !path.isNullOrBlank() &&
-                    File(path).exists()
-                if (ok && _radioState.value.rdsSongTitle.equals(title, ignoreCase = true)) {
-                    _radioState.update { it.copy(animatedArtworkPath = path) }
+                if (entry == null) return@collect
+                if (!_radioState.value.rdsSongTitle.equals(title, ignoreCase = true)) return@collect
+                val mp4Path = entry.localFilePath
+                if (entry.status == TrackCacheStatus.CACHED && !mp4Path.isNullOrBlank() && File(mp4Path).exists()) {
+                    _radioState.update { it.copy(animatedArtworkPath = mp4Path) }
+                } else {
+                    val jpgPath = entry.staticCoverLocalPath
+                    if (!jpgPath.isNullOrBlank() && File(jpgPath).exists()) {
+                        val bmp = BitmapFactory.decodeFile(jpgPath)
+                        if (bmp != null) {
+                            _radioState.update { it.copy(stationLogoBitmap = bmp) }
+                        }
+                    }
                 }
             }
         }
@@ -657,31 +810,31 @@ class TopwayRadioRepository(
         ed.apply()
     }
 
-    private fun registerWifiCallback() {
-        if (isWifiCallbackRegistered) return
+    private fun registerInternetCallback() {
+        if (isNetworkCallbackRegistered) return
         val cm = connectivityManager ?: return
         try {
             val req = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            cm.registerNetworkCallback(req, wifiCallback)
-            isWifiCallbackRegistered = true
+            cm.registerNetworkCallback(req, internetCallback)
+            isNetworkCallbackRegistered = true
         } catch (_: Exception) {
         }
     }
 
-    private fun isOnWifiNow(): Boolean {
+    private fun hasInternetNow(): Boolean {
         val cm = connectivityManager ?: return false
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun updateDebug() {
         val s = _radioState.value
         _radioDebug.value = buildString {
-            append(if (twUtil.isOpened) "Radio TWUtil OK" else "Radio TWUtil OFF (${twUtil.lastError ?: "N/A"})")
-            append(" | pkts=$radioPacketCount src=$lastSourceCode")
+            append(if (twUtil.isOpened) "Radio TWUtil(1) OK" else "Radio TWUtil OFF (${twUtil.lastError ?: "N/A"})")
+            append(" | pkts=$radioPacketCount src=$lastSourceCode 401=$lastRaw401")
             append(" | ${s.band} ${s.formattedFrequency}")
             if (s.rdsPsName.isNotBlank()) append(" PS='${s.rdsPsName}'")
             if (s.rdsRadioText.isNotBlank()) append(" RT='${s.rdsRadioText.take(28)}'")

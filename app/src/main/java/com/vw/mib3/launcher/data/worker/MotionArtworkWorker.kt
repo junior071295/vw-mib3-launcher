@@ -20,9 +20,10 @@ import com.vw.mib3.launcher.data.network.RadioLogoResult
 import java.util.concurrent.TimeUnit
 
 /**
- * WorkManager CoroutineWorker constrained strictly to NetworkType.UNMETERED (Wi-Fi only,
- * never mobile data). Automatically wakes up when Wi-Fi becomes available and caches BOTH:
- * 1) All PENDING Apple Music animated MP4 covers (`TrackCacheEntity`)
+ * WorkManager CoroutineWorker constrained to NetworkType.CONNECTED (works on home Wi-Fi,
+ * phone Wi-Fi hotspots — which Android marks as metered — and 4G SIM head units).
+ * Automatically wakes up when internet becomes available and caches BOTH:
+ * 1) All PENDING Apple Music animated `.mp4` + 600x600 static `.jpg` covers (`TrackCacheEntity`)
  * 2) All PENDING FM/AM Radio station logos (`RadioStationCacheEntity`)
  */
 class MotionArtworkWorker(
@@ -41,7 +42,7 @@ class MotionArtworkWorker(
 
         val pendingTracks = trackDao.getPendingTracks()
         if (pendingTracks.isNotEmpty()) {
-            Log.i(TAG, "Processing ${pendingTracks.size} pending Apple Music motion covers over Wi-Fi")
+            Log.i(TAG, "Processing ${pendingTracks.size} pending Apple Music animated/static covers")
             for (track in pendingTracks) {
                 if (isStopped) break
                 when (val outcome = motionFetcher.fetchAndCache(
@@ -50,11 +51,29 @@ class MotionArtworkWorker(
                     artist = track.artist,
                     album = track.album
                 )) {
-                    is MotionArtworkResult.Success -> {
-                        trackDao.updateStatus(track.trackKey, TrackCacheStatus.CACHED, outcome.localFilePath)
+                    is MotionArtworkResult.AnimatedAndStatic -> {
+                        trackDao.updateArtwork(
+                            trackKey = track.trackKey,
+                            status = TrackCacheStatus.CACHED,
+                            localFilePath = outcome.motionFilePath,
+                            staticCoverLocalPath = outcome.staticCoverPath
+                        )
+                    }
+                    is MotionArtworkResult.StaticOnly -> {
+                        trackDao.updateArtwork(
+                            trackKey = track.trackKey,
+                            status = TrackCacheStatus.STATIC_ONLY,
+                            localFilePath = null,
+                            staticCoverLocalPath = outcome.staticCoverPath
+                        )
                     }
                     is MotionArtworkResult.Unavailable -> {
-                        trackDao.updateStatus(track.trackKey, TrackCacheStatus.UNAVAILABLE, null)
+                        trackDao.updateArtwork(
+                            trackKey = track.trackKey,
+                            status = TrackCacheStatus.UNAVAILABLE,
+                            localFilePath = null,
+                            staticCoverLocalPath = null
+                        )
                     }
                     is MotionArtworkResult.TransientError -> {
                         hadTransientError = true
@@ -65,7 +84,7 @@ class MotionArtworkWorker(
 
         val pendingStations = radioDao.getPendingStations()
         if (pendingStations.isNotEmpty()) {
-            Log.i(TAG, "Processing ${pendingStations.size} pending FM/AM radio station logos over Wi-Fi")
+            Log.i(TAG, "Processing ${pendingStations.size} pending FM/AM radio station logos")
             for (station in pendingStations) {
                 if (isStopped) break
                 when (val outcome = radioFetcher.fetchAndCacheStationLogo(
@@ -96,7 +115,7 @@ class MotionArtworkWorker(
 
         fun enqueueWifiOnlySync(context: Context, replaceExisting: Boolean = false) {
             val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.UNMETERED)
+                .setRequiredNetworkType(NetworkType.CONNECTED)
                 .setRequiresStorageNotLow(true)
                 .build()
 

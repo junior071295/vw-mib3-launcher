@@ -112,7 +112,9 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         radioCacheDao.observeAll()
     ) { tracks, stations ->
         ArtworkCacheSummary(
-            cachedCount = tracks.count { it.status == TrackCacheStatus.CACHED },
+            cachedCount = tracks.count {
+                it.status == TrackCacheStatus.CACHED || it.status == TrackCacheStatus.STATIC_ONLY
+            },
             pendingCount = tracks.count { it.status == TrackCacheStatus.PENDING },
             unavailableCount = tracks.count { it.status == TrackCacheStatus.UNAVAILABLE },
             radioLogosCached = stations.count { it.status == RadioCacheStatus.CACHED },
@@ -327,8 +329,8 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                 trackCacheDao.resetUnavailableToPending()
                 radioCacheDao.resetUnavailableToPending()
             }
-            mediaRepository.syncAllPendingTracksImmediatelyIfWifi()
-            radioRepository.syncPendingRadioLogosIfWifi()
+            mediaRepository.syncAllPendingTracksImmediatelyIfOnline()
+            radioRepository.syncPendingRadioLogosIfOnline()
             MotionArtworkWorker.enqueueWifiOnlySync(app, replaceExisting = true)
         }
     }

@@ -27,14 +27,18 @@ interface TrackCacheDao {
     @Query(
         """
         UPDATE track_artwork_cache
-        SET status = :status, localFilePath = :localFilePath, updatedAt = :updatedAt
+        SET status = :status,
+            localFilePath = :localFilePath,
+            staticCoverLocalPath = :staticCoverLocalPath,
+            updatedAt = :updatedAt
         WHERE trackKey = :trackKey
         """
     )
-    suspend fun updateStatus(
+    suspend fun updateArtwork(
         trackKey: String,
         status: String,
         localFilePath: String?,
+        staticCoverLocalPath: String?,
         updatedAt: Long = System.currentTimeMillis()
     )
 

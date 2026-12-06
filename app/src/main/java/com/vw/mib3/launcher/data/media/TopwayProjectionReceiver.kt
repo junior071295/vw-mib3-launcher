@@ -87,6 +87,17 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         }
 
         /**
+         * Fast lightweight ping to `com.tw.bt` (`GET_ID3_INFO`) that keeps `BroadcastManager.oz = true`
+         * and immediately triggers a fresh `SEND_ID3_INFO` reply with the latest track & progress.
+         */
+        fun requestBtId3Only(context: Context) {
+            try {
+                context.sendBroadcast(Intent("com.unisound.intent.action.GET_ID3_INFO"))
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
          * Requests live media & Bluetooth ID3 state from BOTH Topway `com.tw.bt` and ZLink:
          * - Sending `com.unisound.intent.action.GET_ID3_INFO` sets `BroadcastManager.oz = true`
          *   inside `com.tw.bt` (verified in `Lb/b/a/b/b/a/a;.onReceive`) and IMMEDIATELY unlocks
@@ -257,15 +268,21 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         }
 
         val existing = ProjectionMediaBridge.notificationMedia.value
-        val sameTrack = existing != null && existing.title == title && existing.artist == artist
+        val sameTitle = existing != null && existing.title.equals(title, ignoreCase = true)
+        val resolvedArtist = when {
+            !artist.isNullOrBlank() -> artist
+            sameTitle && existing != null && existing.artist.isNotBlank() -> existing.artist
+            else -> sourceLabel
+        }
+        val sameTrack = sameTitle && existing != null && existing.artist.equals(resolvedArtist, ignoreCase = true)
 
         ProjectionMediaBridge.update(
             NotificationMediaSnapshot(
                 packageName = if (action.contains("zlink", true)) "com.zjinnova.zlink" else "com.tw.bt",
                 sourceLabel = sourceLabel,
                 title = title,
-                artist = artist?.ifBlank { sourceLabel } ?: sourceLabel,
-                album = album,
+                artist = resolvedArtist,
+                album = album.ifBlank { if (sameTitle) existing?.album.orEmpty() else "" },
                 artwork = artwork ?: if (sameTrack) existing?.artwork else null,
                 isPlaying = playingRaw,
                 prevIntent = null,
@@ -275,7 +292,7 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
                 durationMs = if (durationMs > 0L) durationMs else if (sameTrack) existing?.durationMs ?: 0L else 0L
             )
         )
-        ProjectionMediaBridge.updateDebug("ID3 ($sourceLabel): $title - ${artist.orEmpty()}")
+        ProjectionMediaBridge.updateDebug("ID3 ($sourceLabel): $title - $resolvedArtist")
     }
 
     private fun handleZLinkNav(extras: Bundle) {

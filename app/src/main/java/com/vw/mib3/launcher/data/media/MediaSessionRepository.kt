@@ -2,6 +2,7 @@ package com.vw.mib3.launcher.data.media
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -40,13 +41,15 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * Priority-aware MediaSession, Topway Bluetooth ID3 (`SEND_ID3_INFO` + `TWUtil`), and ZLink repository
- * with offline-first Apple Music animated artwork caching:
- * - Saves every downloaded animated `.mp4` permanently to internal storage (`filesDir/motion_artwork`)
- *   and Room (`TrackCacheEntity = CACHED`) so offline playback works instantaneously without internet.
- * - Any track played while offline is stored in Room as `PENDING`.
- * - A live `ConnectivityManager.NetworkCallback` watching `TRANSPORT_WIFI` (plus WorkManager UNMETERED
- *   backup) immediately syncs ALL queued `PENDING` tracks the moment Wi-Fi connects!
+ * Priority-aware MediaSession, Topway Bluetooth ID3 (`SEND_ID3_INFO` + passive `TWUtil 0x9f00`),
+ * and ZLink repository with permanent offline-first Apple Music animated + static HD artwork caching:
+ * - Never opens a competing `TWUtil(8, 0x1c200)` handle against `com.tw.bt`, preventing AVRCP stalls!
+ * - Polls `com.unisound.intent.action.GET_ID3_INFO` every 1.5s + immediate burst after skip/play
+ *   or `0x9f00` title changes for crisp Bluetooth & ZLink track updates.
+ * - Saves BOTH animated `.mp4` (`filesDir/motion_artwork`) AND 600x600 static `.jpg` fallback
+ *   (`filesDir/static_artwork`) permanently on device for instant offline display.
+ * - Works on home Wi-Fi, phone Wi-Fi hotspots (even metered), and 4G SIM head units, while queuing
+ *   all offline tracks as `PENDING` in Room to auto-sync the moment internet returns.
  */
 class MediaSessionRepository(
     private val context: Context,
@@ -55,22 +58,20 @@ class MediaSessionRepository(
 ) {
     companion object {
         private const val TAG = "MediaSessionRepository"
-        private const val BT_TW_HANDLER_NAME = "VwMib3BtId3"
-        private const val BT_TW_MODULE_ID = 8
-        private const val BT_TW_BAUD = 0x1c200 // 115200 — verified in com.tw.bt b.b.a.b.b.b.d.open()
-        private const val BT_MSG_RETURN_MS = 0x0047
-        private const val BT_MSG_RETURN_ID3 = 0xff03
+        private const val SYS_MEDIA_HANDLER_NAME = "VwMib3SysMedia"
         private const val MSG_SYS_MEDIA_TITLE = 0x9f00
         private const val MSG_AUDIO_SOURCE_SWITCH = 0x9e11
-        private val BT_TW_CHANNELS = shortArrayOf(
-            0x010b, 0x0112, 0x0201, 0x0203, 0x0301, 0x0510,
-            0x9e08.toShort(), 0x9e1d.toShort(), 0x9f00.toShort()
+
+        // Passive system-wide media title bus ONLY (identical to com.tw.carinfoservice;
+        // does NOT touch moduleId=8 / 115200 baud so com.tw.bt keeps clean uninterrupted AVRCP!).
+        private val PASSIVE_MEDIA_CHANNELS = shortArrayOf(
+            0x9f00.toShort()
         )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val btTwUtil = TwUtilBridge("VwBtTwUtil")
+    private val passiveTwUtil = TwUtilBridge("VwSysMediaTwUtil")
     private val mediaSessionManager =
         context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
     private val audioManager =
@@ -87,11 +88,13 @@ class MediaSessionRepository(
     private var latestControllers: List<MediaController> = emptyList()
     private var latestNotificationMedia: NotificationMediaSnapshot? = null
     private var trackCacheObserverJob: Job? = null
-    private var wifiBatchSyncJob: Job? = null
+    private var batchSyncJob: Job? = null
+    private var currentTrackFetchJob: Job? = null
     private var systemSettingsPollJob: Job? = null
+    private var lastArtworkTrackKey: String? = null
     private var isListening = false
     private var isReceiverRegistered = false
-    private var isWifiCallbackRegistered = false
+    private var isNetworkCallbackRegistered = false
 
     private val _nowPlaying = MutableStateFlow(NowPlayingState())
     val nowPlaying: StateFlow<NowPlayingState> = _nowPlaying.asStateFlow()
@@ -99,17 +102,15 @@ class MediaSessionRepository(
     private val _mediaDebugSummary = MutableStateFlow("Media: sin sesiones activas")
     val mediaDebugSummary: StateFlow<String> = _mediaDebugSummary.asStateFlow()
 
-    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+    private val internetNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            Log.i(TAG, "Wi-Fi connected! Triggering immediate sync of all queued offline covers.")
-            syncAllPendingTracksImmediatelyIfWifi()
+            Log.i(TAG, "Internet connected! Triggering immediate sync of all queued offline covers.")
+            syncAllPendingTracksImmediatelyIfOnline()
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            ) {
-                syncAllPendingTracksImmediatelyIfWifi()
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                syncAllPendingTracksImmediatelyIfOnline()
             }
         }
     }
@@ -135,85 +136,50 @@ class MediaSessionRepository(
             reEvaluateActiveSource()
         }
 
-    private val btTwHandler = object : Handler(Looper.getMainLooper()) {
+    private val passiveTwHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            when (msg.what) {
-                MSG_SYS_MEDIA_TITLE -> {
-                    // System-wide Topway title bus (verified in com.tw.bt & com.tw.carinfoservice):
-                    // arg1 == 8 (Bluetooth Music) or 3 (Local Music), arg2 == 1/0 playState, obj == String title
-                    if (msg.arg1 != 8 && msg.arg1 != 3) return
-                    val title = (msg.obj as? String)?.trim().orEmpty()
-                    if (title.isBlank()) return
-                    val isPlaying = msg.arg2 != 0
-                    val cur = ProjectionMediaBridge.notificationMedia.value
-                    val sameTitle = cur != null && cur.title == title
-                    val sourceLabel = if (msg.arg1 == 8) "Bluetooth Audio" else "Música Local"
-                    ProjectionMediaBridge.update(
-                        NotificationMediaSnapshot(
-                            packageName = if (msg.arg1 == 8) "com.tw.bt" else "com.tw.music",
-                            sourceLabel = sourceLabel,
-                            title = title,
-                            artist = if (sameTitle && !cur?.artist.isNullOrBlank()) cur!!.artist else sourceLabel,
-                            album = if (sameTitle) cur?.album.orEmpty() else "",
-                            artwork = if (sameTitle) cur?.artwork else null,
-                            isPlaying = isPlaying,
-                            prevIntent = null,
-                            playPauseIntent = null,
-                            nextIntent = null,
-                            positionMs = if (sameTitle) cur?.positionMs ?: 0L else 0L,
-                            durationMs = if (sameTitle) cur?.durationMs ?: 0L else 0L
-                        )
-                    )
-                    ProjectionMediaBridge.updateDebug("TWUtil 0x9f00(src=${msg.arg1},play=$isPlaying): $title")
-                }
-
-                BT_MSG_RETURN_ID3 -> {
-                    val pair = TwUtilBridge.extractTwObjectFields(msg.obj) ?: return
-                    val title = pair.first?.toString()?.trim().orEmpty()
-                    val artistAlbumRaw = pair.second?.toString()?.trim().orEmpty()
-                    if (title.isBlank()) return
-                    val sepIdx = artistAlbumRaw.lastIndexOf("-#")
-                    val artist = if (sepIdx >= 0) artistAlbumRaw.substring(0, sepIdx).trim() else artistAlbumRaw
-                    val album = if (sepIdx >= 0) artistAlbumRaw.substring(sepIdx + 2).trim() else ""
-                    val cur = ProjectionMediaBridge.notificationMedia.value
-                    val sameTrack = cur != null && cur.title == title && cur.artist == artist
-                    ProjectionMediaBridge.update(
-                        NotificationMediaSnapshot(
-                            packageName = "com.tw.bt",
-                            sourceLabel = "Bluetooth Audio",
-                            title = title,
-                            artist = artist.ifBlank { "Bluetooth Audio" },
-                            album = album,
-                            artwork = if (sameTrack) cur?.artwork else null,
-                            isPlaying = commandRepository.state.value.btMusicPlaying ?: true,
-                            prevIntent = null,
-                            playPauseIntent = null,
-                            nextIntent = null,
-                            positionMs = if (sameTrack) cur?.positionMs ?: 0L else 0L,
-                            durationMs = if (sameTrack) cur?.durationMs ?: 0L else 0L
-                        )
-                    )
-                    ProjectionMediaBridge.updateDebug("TWUtil(8) ID3: $title - $artist")
-                }
-
-                BT_MSG_RETURN_MS -> {
-                    val totalRaw = msg.arg2.toLong()
-                    val curRaw = (msg.arg1 and 0x7FFFFFFF).toLong()
-                    if (totalRaw <= 0L) return
-                    val totalMs = if (totalRaw < 10_000L) totalRaw * 1000L else totalRaw
-                    val curMs = if (curRaw < 10_000L && totalMs > 10_000L) curRaw * 1000L else curRaw
-                    val cur = ProjectionMediaBridge.notificationMedia.value
-                    if (cur != null) {
-                        ProjectionMediaBridge.update(cur.copy(positionMs = curMs, durationMs = totalMs))
-                    }
-                }
+            if (msg.what != MSG_SYS_MEDIA_TITLE) return
+            // System-wide Topway title bus (verified in com.tw.bt & com.tw.carinfoservice):
+            // arg1 == 8 (Bluetooth Music) or 3 (Local Music), arg2 == 1/0 playState, obj == String title
+            if (msg.arg1 != 8 && msg.arg1 != 3) return
+            val title = (msg.obj as? String)?.trim().orEmpty()
+            if (title.isBlank()) return
+            val isPlaying = msg.arg2 != 0
+            val cur = ProjectionMediaBridge.notificationMedia.value
+            val sameTitle = cur != null && cur.title.equals(title, ignoreCase = true)
+            val sourceLabel = if (msg.arg1 == 8) "Bluetooth Audio" else "Música Local"
+            val preservedArtist = if (sameTitle && cur != null && !TrackCacheEntity.isPlaceholderArtist(cur.artist)) {
+                cur.artist
+            } else {
+                sourceLabel
+            }
+            ProjectionMediaBridge.update(
+                NotificationMediaSnapshot(
+                    packageName = if (msg.arg1 == 8) "com.tw.bt" else "com.tw.music",
+                    sourceLabel = sourceLabel,
+                    title = title,
+                    artist = preservedArtist,
+                    album = if (sameTitle) cur?.album.orEmpty() else "",
+                    artwork = if (sameTitle) cur?.artwork else null,
+                    isPlaying = isPlaying,
+                    prevIntent = null,
+                    playPauseIntent = null,
+                    nextIntent = null,
+                    positionMs = if (sameTitle) cur?.positionMs ?: 0L else 0L,
+                    durationMs = if (sameTitle) cur?.durationMs ?: 0L else 0L
+                )
+            )
+            ProjectionMediaBridge.updateDebug("TWUtil 0x9f00(src=${msg.arg1},play=$isPlaying): $title")
+            // Immediately ask com.tw.bt for full SEND_ID3_INFO (artist + progress + duration)
+            if (msg.arg1 == 8 && (!sameTitle || TrackCacheEntity.isPlaceholderArtist(preservedArtist))) {
+                triggerFastBtId3Burst()
             }
         }
     }
 
     init {
         observeProjectionBridge()
-        registerWifiAutoSyncCallback()
+        registerInternetAutoSyncCallback()
         startProgressTicker()
         commandRepository.onBtPlayStateChanged = { isPlaying ->
             val cur = ProjectionMediaBridge.notificationMedia.value
@@ -227,6 +193,7 @@ class MediaSessionRepository(
                     state
                 }
             }
+            triggerFastBtId3Burst()
         }
     }
 
@@ -239,31 +206,31 @@ class MediaSessionRepository(
         }
     }
 
-    private fun registerWifiAutoSyncCallback() {
-        if (isWifiCallbackRegistered) return
+    private fun registerInternetAutoSyncCallback() {
+        if (isNetworkCallbackRegistered) return
         val cm = connectivityManager ?: return
         try {
             val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            cm.registerNetworkCallback(request, wifiNetworkCallback)
-            isWifiCallbackRegistered = true
+            cm.registerNetworkCallback(request, internetNetworkCallback)
+            isNetworkCallbackRegistered = true
         } catch (e: Exception) {
-            Log.w(TAG, "Unable to register Wi-Fi NetworkCallback", e)
+            Log.w(TAG, "Unable to register Internet NetworkCallback", e)
         }
     }
 
     fun start() {
         registerProjectionReceiver()
-        if (!btTwUtil.isOpened && btTwUtil.open(BT_TW_CHANNELS, baudOrFlag = BT_TW_BAUD, moduleId = BT_TW_MODULE_ID)) {
-            btTwUtil.addHandler(BT_TW_HANDLER_NAME, btTwHandler)
+        if (!passiveTwUtil.isOpened && passiveTwUtil.open(PASSIVE_MEDIA_CHANNELS)) {
+            passiveTwUtil.addHandler(SYS_MEDIA_HANDLER_NAME, passiveTwHandler)
         }
         TopwayProjectionReceiver.requestZLinkHandshake(context)
         startTopwaySystemSettingsPoller()
         MediaNotificationListener.requestRebindIfPermitted(context)
 
-        if (isOnWifiNow()) {
-            syncAllPendingTracksImmediatelyIfWifi()
+        if (hasInternetNow()) {
+            syncAllPendingTracksImmediatelyIfOnline()
         }
 
         if (isListening) return
@@ -286,7 +253,7 @@ class MediaSessionRepository(
 
     fun stop() {
         systemSettingsPollJob?.cancel()
-        btTwUtil.close(BT_TW_HANDLER_NAME)
+        passiveTwUtil.close(SYS_MEDIA_HANDLER_NAME)
         if (isListening) {
             try {
                 mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
@@ -295,23 +262,31 @@ class MediaSessionRepository(
             isListening = false
         }
         unregisterProjectionReceiver()
-        if (isWifiCallbackRegistered) {
+        if (isNetworkCallbackRegistered) {
             try {
-                connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback)
+                connectivityManager?.unregisterNetworkCallback(internetNetworkCallback)
             } catch (_: Exception) {
             }
-            isWifiCallbackRegistered = false
+            isNetworkCallbackRegistered = false
         }
         detachController()
     }
 
     /** Switches Topway hardware audio back to Bluetooth Music (`0x9e11, 0xc0, 0x08`) & unlocks ID3. */
     fun activateBluetoothAudio() {
-        if (btTwUtil.isOpened) {
-            btTwUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x08)
+        if (passiveTwUtil.isOpened) {
+            passiveTwUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x08)
         }
         commandRepository.btOpenMusic()
         TopwayProjectionReceiver.requestZLinkHandshake(context)
+        triggerFastBtId3Burst()
+    }
+
+    private fun triggerFastBtId3Burst() {
+        TopwayProjectionReceiver.requestBtId3Only(context)
+        mainHandler.postDelayed({ TopwayProjectionReceiver.requestBtId3Only(context) }, 260L)
+        mainHandler.postDelayed({ TopwayProjectionReceiver.requestBtId3Only(context) }, 850L)
+        mainHandler.postDelayed({ TopwayProjectionReceiver.requestBtId3Only(context) }, 1700L)
     }
 
     private fun startTopwaySystemSettingsPoller() {
@@ -320,12 +295,14 @@ class MediaSessionRepository(
             var tick = 0
             while (isActive) {
                 TopwayProjectionReceiver.pollTopwaySystemSettings(context)
-                // Re-send GET_ID3_INFO every 6s so com.tw.bt keeps oz=true even after phone reconnect
-                if (tick % 3 == 0) {
+                // Fast 1.5s BT ID3 ping keeps com.tw.bt oz=true and refreshes track changes rapidly
+                if (tick % 6 == 0) {
                     TopwayProjectionReceiver.requestZLinkHandshake(context)
+                } else {
+                    TopwayProjectionReceiver.requestBtId3Only(context)
                 }
                 tick++
-                delay(2_000L)
+                delay(1_500L)
             }
         }
     }
@@ -387,6 +364,7 @@ class MediaSessionRepository(
         if (state.packageName == "com.tw.bt" || commandRepository.state.value.btConnected) {
             if (commandRepository.btPlayPause()) {
                 _nowPlaying.update { it.copy(isPlaying = !it.isPlaying) }
+                triggerFastBtId3Burst()
                 return
             }
         }
@@ -394,6 +372,7 @@ class MediaSessionRepository(
         if (!sentCmd) {
             dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
         }
+        triggerFastBtId3Burst()
     }
 
     fun skipToNext() {
@@ -412,11 +391,15 @@ class MediaSessionRepository(
             }
         }
         if (state.packageName == "com.tw.bt" || commandRepository.state.value.btConnected) {
-            if (commandRepository.btNext()) return
+            if (commandRepository.btNext()) {
+                triggerFastBtId3Burst()
+                return
+            }
         }
         if (!commandRepository.mediaNext()) {
             dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
         }
+        triggerFastBtId3Burst()
     }
 
     fun skipToPrevious() {
@@ -435,11 +418,15 @@ class MediaSessionRepository(
             }
         }
         if (state.packageName == "com.tw.bt" || commandRepository.state.value.btConnected) {
-            if (commandRepository.btPrevious()) return
+            if (commandRepository.btPrevious()) {
+                triggerFastBtId3Burst()
+                return
+            }
         }
         if (!commandRepository.mediaPrevious()) {
             dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
         }
+        triggerFastBtId3Burst()
     }
 
     fun seekTo(positionMs: Long) {
@@ -486,7 +473,7 @@ class MediaSessionRepository(
             "${c.packageName}(st=$st,md=$keys)"
         }
         _mediaDebugSummary.value =
-            "Sesiones(${controllers.size}): [$sessionDetails] | ID3/Bridge: ${projectionNotif?.title ?: "ninguno"}"
+            "Sesiones(${controllers.size}): [$sessionDetails] | ID3/Bridge: ${projectionNotif?.title ?: "ninguno"} (${projectionNotif?.artist ?: "-"})"
 
         val playingProjectionWithMeta = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && isControllerPlaying(it) && hasActiveMetadata(it)
@@ -512,9 +499,7 @@ class MediaSessionRepository(
             return
         }
 
-        // Priority 2: Live Topway Bluetooth / ZLink SEND_ID3_INFO or TWUtil ID3 metadata!
-        // Note: On Topway TS10, ZLink often holds an empty MediaSession while `com.tw.bt` broadcasts
-        // the real song title/artist via `com.unisound.intent.action.SEND_ID3_INFO`.
+        // Priority 2: Live Topway Bluetooth / ZLink SEND_ID3_INFO or 0x9f00 metadata!
         if (projectionNotif != null && projectionNotif.isPlaying) {
             detachController()
             val labelOverride = if (anyConnectedProjection != null &&
@@ -563,6 +548,7 @@ class MediaSessionRepository(
         }
 
         detachController()
+        lastArtworkTrackKey = null
         _nowPlaying.value = NowPlayingState()
     }
 
@@ -587,7 +573,10 @@ class MediaSessionRepository(
 
     private fun syncFromNotificationSnapshot(snapshot: NotificationMediaSnapshot) {
         val previous = _nowPlaying.value
-        val trackChanged = previous.title != snapshot.title || previous.artist != snapshot.artist
+        val newKey = TrackCacheEntity.buildKey(snapshot.artist, snapshot.title)
+        val prevKey = TrackCacheEntity.buildKey(previous.artist, previous.title)
+        val trackChanged = newKey != prevKey || lastArtworkTrackKey != newKey
+        val titleChanged = !previous.title.equals(snapshot.title, ignoreCase = true)
 
         _nowPlaying.update {
             it.copy(
@@ -595,18 +584,20 @@ class MediaSessionRepository(
                 artist = snapshot.artist,
                 album = snapshot.album,
                 isPlaying = snapshot.isPlaying,
-                positionMs = if (snapshot.positionMs > 0L) snapshot.positionMs else if (trackChanged) 0L else it.positionMs,
-                durationMs = if (snapshot.durationMs > 0L) snapshot.durationMs else if (trackChanged) 0L else it.durationMs,
+                positionMs = if (snapshot.positionMs > 0L) snapshot.positionMs else if (titleChanged) 0L else it.positionMs,
+                durationMs = if (snapshot.durationMs > 0L) snapshot.durationMs else if (titleChanged) 0L else it.durationMs,
                 sourceLabel = snapshot.sourceLabel,
                 packageName = snapshot.packageName,
-                staticArtwork = snapshot.artwork ?: if (trackChanged) null else it.staticArtwork,
-                animatedArtworkPath = if (trackChanged) null else it.animatedArtworkPath,
+                // Keep existing decoded cover if only artist upgraded on the same title until new cover arrives
+                staticArtwork = snapshot.artwork ?: if (titleChanged) null else it.staticArtwork,
+                animatedArtworkPath = if (titleChanged) null else it.animatedArtworkPath,
                 hasActiveSession = true
             )
         }
 
-        if (trackChanged) {
-            handleNewTrackForMotionCache(snapshot.title, snapshot.artist, snapshot.album)
+        if (trackChanged && snapshot.title.isNotBlank()) {
+            lastArtworkTrackKey = newKey
+            handleNewTrackForArtworkCache(snapshot.title, snapshot.artist, snapshot.album)
         }
     }
 
@@ -639,7 +630,10 @@ class MediaSessionRepository(
         val position = computeCurrentPositionMs(playback)
 
         val previous = _nowPlaying.value
-        val trackChanged = previous.title != title || previous.artist != artist
+        val newKey = TrackCacheEntity.buildKey(artist, title)
+        val prevKey = TrackCacheEntity.buildKey(previous.artist, previous.title)
+        val trackChanged = newKey != prevKey || lastArtworkTrackKey != newKey
+        val titleChanged = !previous.title.equals(title, ignoreCase = true)
 
         _nowPlaying.update {
             it.copy(
@@ -651,89 +645,132 @@ class MediaSessionRepository(
                 durationMs = duration,
                 sourceLabel = source,
                 packageName = pkg,
-                staticArtwork = bitmap,
-                animatedArtworkPath = if (trackChanged) null else it.animatedArtworkPath,
+                staticArtwork = bitmap ?: if (titleChanged) null else it.staticArtwork,
+                animatedArtworkPath = if (titleChanged) null else it.animatedArtworkPath,
                 hasActiveSession = true
             )
         }
 
         if (trackChanged && !rawTitle.isNullOrBlank()) {
-            handleNewTrackForMotionCache(title = title, artist = artist, album = album)
+            lastArtworkTrackKey = newKey
+            handleNewTrackForArtworkCache(title = title, artist = artist, album = album)
         }
-    }
-
-    private fun isOnWifiNow(): Boolean {
-        val cm = connectivityManager ?: return false
-        val activeNet = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(activeNet) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
     /**
-     * Downloads EVERY track stored as PENDING in Room immediately while Wi-Fi is active,
-     * saving `.mp4` files permanently to internal storage for offline playback next time.
+     * Checks active internet connectivity across Wi-Fi, phone hotspots (even metered), Ethernet,
+     * and 4G SIM head units so artwork downloads work reliably in-car and queue offline when disconnected.
      */
-    fun syncAllPendingTracksImmediatelyIfWifi() {
-        if (!isOnWifiNow()) {
+    private fun hasInternetNow(): Boolean {
+        val cm = connectivityManager ?: return false
+        val activeNet = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNet) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Downloads EVERY track stored as PENDING in Room immediately while online, saving BOTH
+     * animated `.mp4` and 600x600 static `.jpg` fallback covers permanently for offline reuse.
+     */
+    fun syncAllPendingTracksImmediatelyIfOnline() {
+        if (!hasInternetNow()) {
             MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
             return
         }
-        if (wifiBatchSyncJob?.isActive == true) return
+        if (batchSyncJob?.isActive == true) return
 
-        wifiBatchSyncJob = scope.launch {
+        batchSyncJob = scope.launch {
             val pending = trackCacheDao.getPendingTracks()
             if (pending.isEmpty()) return@launch
-            Log.i(TAG, "Syncing ${pending.size} pending animated covers immediately on Wi-Fi")
+            Log.i(TAG, "Syncing ${pending.size} pending Apple Music covers immediately")
 
             for (track in pending) {
-                if (!isActive || !isOnWifiNow()) {
+                if (!isActive || !hasInternetNow()) {
                     MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
                     break
                 }
-                when (val outcome = motionFetcher.fetchAndCache(track.trackKey, track.title, track.artist, track.album)) {
-                    is MotionArtworkResult.Success -> {
-                        trackCacheDao.updateStatus(track.trackKey, TrackCacheStatus.CACHED, outcome.localFilePath)
-                    }
-                    is MotionArtworkResult.Unavailable -> {
-                        trackCacheDao.updateStatus(track.trackKey, TrackCacheStatus.UNAVAILABLE, null)
-                    }
-                    is MotionArtworkResult.TransientError -> {
-                        // Keep PENDING in Room so next Wi-Fi session retries!
-                        MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
-                    }
-                }
+                fetchAndPersistSingleTrack(track)
             }
         }
     }
 
-    private fun handleNewTrackForMotionCache(title: String, artist: String, album: String) {
-        val trackKey = TrackCacheEntity.buildKey(artist, title)
-        trackCacheObserverJob?.cancel()
+    private suspend fun fetchAndPersistSingleTrack(track: TrackCacheEntity) {
+        when (val outcome = motionFetcher.fetchAndCache(track.trackKey, track.title, track.artist, track.album)) {
+            is MotionArtworkResult.AnimatedAndStatic -> {
+                trackCacheDao.updateArtwork(
+                    trackKey = track.trackKey,
+                    status = TrackCacheStatus.CACHED,
+                    localFilePath = outcome.motionFilePath,
+                    staticCoverLocalPath = outcome.staticCoverPath
+                )
+            }
+            is MotionArtworkResult.StaticOnly -> {
+                trackCacheDao.updateArtwork(
+                    trackKey = track.trackKey,
+                    status = TrackCacheStatus.STATIC_ONLY,
+                    localFilePath = null,
+                    staticCoverLocalPath = outcome.staticCoverPath
+                )
+            }
+            is MotionArtworkResult.Unavailable -> {
+                trackCacheDao.updateArtwork(
+                    trackKey = track.trackKey,
+                    status = TrackCacheStatus.UNAVAILABLE,
+                    localFilePath = null,
+                    staticCoverLocalPath = null
+                )
+            }
+            is MotionArtworkResult.TransientError -> {
+                // Keep PENDING in Room so next online session retries!
+                MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+            }
+        }
+    }
 
-        scope.launch {
+    private fun handleNewTrackForArtworkCache(title: String, artist: String, album: String) {
+        val effectiveArtist = if (TrackCacheEntity.isPlaceholderArtist(artist)) "" else artist.trim()
+        val trackKey = TrackCacheEntity.buildKey(effectiveArtist, title)
+        trackCacheObserverJob?.cancel()
+        currentTrackFetchJob?.cancel()
+
+        currentTrackFetchJob = scope.launch {
             val existing = trackCacheDao.getByKey(trackKey)
             val needsFetch = when {
                 existing == null -> {
                     trackCacheDao.insertIfAbsent(
                         TrackCacheEntity(
                             trackKey = trackKey,
-                            title = title,
-                            artist = artist,
-                            album = album,
+                            title = title.trim(),
+                            artist = effectiveArtist,
+                            album = album.trim(),
                             status = TrackCacheStatus.PENDING,
-                            localFilePath = null
+                            localFilePath = null,
+                            staticCoverLocalPath = null
                         )
                     )
                     true
                 }
                 existing.status == TrackCacheStatus.CACHED -> {
-                    val path = existing.localFilePath
-                    if (!path.isNullOrBlank() && File(path).exists()) {
-                        // Works 100% OFFLINE straight from permanent internal cache!
-                        _nowPlaying.update { it.copy(animatedArtworkPath = path) }
+                    val mp4Ok = !existing.localFilePath.isNullOrBlank() && File(existing.localFilePath).exists()
+                    val jpgOk = !existing.staticCoverLocalPath.isNullOrBlank() && File(existing.staticCoverLocalPath).exists()
+                    if (mp4Ok) {
+                        applyCachedArtworkToState(trackKey, existing.localFilePath, if (jpgOk) existing.staticCoverLocalPath else null)
+                        false
+                    } else if (jpgOk) {
+                        applyCachedArtworkToState(trackKey, null, existing.staticCoverLocalPath)
                         false
                     } else {
-                        trackCacheDao.updateStatus(trackKey, TrackCacheStatus.PENDING, null)
+                        trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.PENDING, null, null)
+                        true
+                    }
+                }
+                existing.status == TrackCacheStatus.STATIC_ONLY -> {
+                    val jpgOk = !existing.staticCoverLocalPath.isNullOrBlank() && File(existing.staticCoverLocalPath).exists()
+                    if (jpgOk) {
+                        applyCachedArtworkToState(trackKey, null, existing.staticCoverLocalPath)
+                        false
+                    } else {
+                        trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.PENDING, null, null)
                         true
                     }
                 }
@@ -742,10 +779,20 @@ class MediaSessionRepository(
             }
 
             if (needsFetch) {
-                if (isOnWifiNow()) {
-                    syncAllPendingTracksImmediatelyIfWifi()
+                if (hasInternetNow()) {
+                    // Fetch the CURRENT track immediately without waiting behind older queued items!
+                    val target = trackCacheDao.getByKey(trackKey) ?: TrackCacheEntity(
+                        trackKey = trackKey,
+                        title = title.trim(),
+                        artist = effectiveArtist,
+                        album = album.trim(),
+                        status = TrackCacheStatus.PENDING
+                    )
+                    fetchAndPersistSingleTrack(target)
+                    // Also drain any other offline-queued tracks in background
+                    syncAllPendingTracksImmediatelyIfOnline()
                 } else {
-                    // Offline / cellular: stay PENDING in Room database + schedule Wi-Fi WorkManager
+                    // Offline: stay PENDING in Room database + schedule WorkManager auto-sync
                     MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
                 }
             }
@@ -753,17 +800,44 @@ class MediaSessionRepository(
 
         trackCacheObserverJob = scope.launch {
             trackCacheDao.observeByKey(trackKey).collect { entry ->
-                val path = entry?.localFilePath
-                val validFile = entry?.status == TrackCacheStatus.CACHED &&
-                    !path.isNullOrBlank() &&
-                    File(path).exists()
-                _nowPlaying.update { current ->
-                    if (TrackCacheEntity.buildKey(current.artist, current.title) == trackKey) {
-                        current.copy(animatedArtworkPath = if (validFile) path else null)
-                    } else {
-                        current
-                    }
+                if (entry == null) return@collect
+                val mp4Path = entry.localFilePath?.takeIf {
+                    entry.status == TrackCacheStatus.CACHED && it.isNotBlank() && File(it).exists()
                 }
+                val jpgPath = entry.staticCoverLocalPath?.takeIf {
+                    it.isNotBlank() && File(it).exists()
+                }
+                applyCachedArtworkToState(trackKey, mp4Path, jpgPath)
+            }
+        }
+    }
+
+    private fun applyCachedArtworkToState(
+        trackKey: String,
+        mp4Path: String?,
+        staticCoverPath: String?
+    ) {
+        val current = _nowPlaying.value
+        if (TrackCacheEntity.buildKey(current.artist, current.title) != trackKey) return
+
+        val decodedBitmap = if (current.staticArtwork == null && !staticCoverPath.isNullOrBlank()) {
+            try {
+                BitmapFactory.decodeFile(staticCoverPath)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+
+        _nowPlaying.update { state ->
+            if (TrackCacheEntity.buildKey(state.artist, state.title) == trackKey) {
+                state.copy(
+                    animatedArtworkPath = mp4Path,
+                    staticArtwork = state.staticArtwork ?: decodedBitmap
+                )
+            } else {
+                state
             }
         }
     }
@@ -779,6 +853,11 @@ class MediaSessionRepository(
                 if (activeController != null && controllerPlayback != null) {
                     val computed = computeCurrentPositionMs(controllerPlayback)
                     _nowPlaying.update { it.copy(positionMs = computed) }
+                } else if (state.durationMs > 0L && state.positionMs < state.durationMs) {
+                    // Smoothly tick BT/ZLink track progress between SEND_ID3_INFO updates
+                    _nowPlaying.update {
+                        it.copy(positionMs = (it.positionMs + 500L).coerceAtMost(it.durationMs))
+                    }
                 }
             }
         }

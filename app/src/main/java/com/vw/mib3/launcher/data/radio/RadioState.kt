@@ -85,8 +85,9 @@ data class RadioState(
                 "$freqRaw"
             } else {
                 val mhz = when {
-                    freqRaw >= 8000 -> freqRaw / 100.0
-                    freqRaw >= 800 -> freqRaw / 10.0
+                    freqRaw >= 60000 -> freqRaw / 1000.0
+                    freqRaw >= 6000 -> freqRaw / 100.0
+                    freqRaw >= 600 -> freqRaw / 10.0
                     else -> freqRaw.toDouble()
                 }
                 String.format(Locale.US, "%.1f", mhz)
