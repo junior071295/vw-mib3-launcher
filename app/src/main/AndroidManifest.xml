@@ -20,8 +20,9 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
-    <!-- Optional location fallback for ambient weather when CAN ambient temp unavailable -->
+    <!-- GPS location for FM/AM radio station identification by city + frequency -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <queries>
         <package android:name="com.tw.carinfoservice" />

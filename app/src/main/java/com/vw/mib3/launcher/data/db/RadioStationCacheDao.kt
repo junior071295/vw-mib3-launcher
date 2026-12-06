@@ -27,11 +27,21 @@ interface RadioStationCacheDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(entity: RadioStationCacheEntity): Long
 
-    @Query("UPDATE radio_station_cache SET status = :status, logoLocalPath = :localPath, updatedAt = :updatedAt WHERE stationKey = :stationKey")
-    suspend fun updateStatus(
+    @Query(
+        """
+        UPDATE radio_station_cache
+        SET status = :status,
+            logoLocalPath = :localPath,
+            stationName = CASE WHEN :resolvedName IS NOT NULL AND LENGTH(:resolvedName) > 0 THEN :resolvedName ELSE stationName END,
+            updatedAt = :updatedAt
+        WHERE stationKey = :stationKey
+        """
+    )
+    suspend fun updateResolvedStation(
         stationKey: String,
         status: String,
         localPath: String?,
+        resolvedName: String?,
         updatedAt: Long = System.currentTimeMillis()
     )
 

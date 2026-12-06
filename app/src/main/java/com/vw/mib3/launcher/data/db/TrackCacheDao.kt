@@ -15,6 +15,9 @@ interface TrackCacheDao {
     @Query("SELECT * FROM track_artwork_cache WHERE trackKey = :trackKey LIMIT 1")
     fun observeByKey(trackKey: String): Flow<TrackCacheEntity?>
 
+    @Query("SELECT * FROM track_artwork_cache WHERE status IN ('CACHED', 'STATIC_ONLY') ORDER BY updatedAt DESC")
+    suspend fun getAllCachedTracks(): List<TrackCacheEntity>
+
     @Query("SELECT * FROM track_artwork_cache WHERE status = 'PENDING' ORDER BY updatedAt DESC")
     suspend fun getPendingTracks(): List<TrackCacheEntity>
 
@@ -23,6 +26,9 @@ interface TrackCacheDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(entity: TrackCacheEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: TrackCacheEntity)
 
     @Query(
         """

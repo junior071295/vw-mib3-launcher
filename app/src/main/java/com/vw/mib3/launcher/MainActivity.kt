@@ -68,10 +68,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.any { it }) {
+            viewModel.onResumeLifecycle()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureImmersiveAutomotiveWindow()
         refreshPermissionStates()
+        requestLocationPermissionIfNeeded()
 
         // Home Launcher back behavior: collapse Expanded Now Playing first, else return to Inicio
         onBackPressedDispatcher.addCallback(
@@ -226,6 +235,28 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "El visualizador de audio ya tiene permiso", Toast.LENGTH_SHORT).show()
         } else {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun requestLocationPermissionIfNeeded() {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            try {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 

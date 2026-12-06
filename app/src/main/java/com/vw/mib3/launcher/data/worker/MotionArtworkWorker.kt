@@ -94,10 +94,20 @@ class MotionArtworkWorker(
                     frequencyRaw = station.frequencyKhzOr10Khz
                 )) {
                     is RadioLogoResult.Success -> {
-                        radioDao.updateStatus(station.stationKey, RadioCacheStatus.CACHED, outcome.localFilePath)
+                        radioDao.updateResolvedStation(
+                            stationKey = station.stationKey,
+                            status = RadioCacheStatus.CACHED,
+                            localPath = outcome.localFilePath,
+                            resolvedName = outcome.resolvedStationName
+                        )
                     }
                     is RadioLogoResult.Unavailable -> {
-                        radioDao.updateStatus(station.stationKey, RadioCacheStatus.UNAVAILABLE, null)
+                        radioDao.updateResolvedStation(
+                            stationKey = station.stationKey,
+                            status = RadioCacheStatus.UNAVAILABLE,
+                            localPath = null,
+                            resolvedName = null
+                        )
                     }
                     is RadioLogoResult.TransientError -> {
                         hadTransientError = true

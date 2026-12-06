@@ -89,6 +89,12 @@ class TopwayCanRepository(
     @Volatile
     private var lastRpm050bMs = 0L
     @Volatile
+    private var lastAidlRpmMs = 0L
+    @Volatile
+    private var lastVw41NonZeroRpmMs = 0L
+    @Volatile
+    private var lastVw41NonZeroSpeedMs = 0L
+    @Volatile
     private var vwTwPackets = 0
     @Volatile
     private var vwTwLastInfo = ""
@@ -112,14 +118,16 @@ class TopwayCanRepository(
         override fun handleMessage(msg: Message) {
             when (msg.what) {
                 VW_CAN_ENGINE_SPEED_WHAT -> {
-                    // Verified in com.tw.carinfoservice Lc/b/a/h/b$a: 0x050b -> arg2=RPM, arg1=Speed
+                    // Verified in com.tw.carinfoservice Lc/b/a/h/b$a:
+                    // Enabled by TWUtil.write(0x050b, 3, 0); returns arg2=RPM, arg1=Speed
                     vwTwPackets++
-                    lastVwTwPacketMs = System.currentTimeMillis()
+                    val now = System.currentTimeMillis()
+                    lastVwTwPacketMs = now
                     val rawSpd = msg.arg1
                     val rawRpm = msg.arg2
                     val hasRpm = rawRpm in 0..8500 && rawRpm != 0xFFFF
                     val hasSpd = rawSpd in 0..260 && rawSpd != 0xFFFF
-                    if (hasRpm) lastRpm050bMs = lastVwTwPacketMs
+                    if (hasRpm) lastRpm050bMs = now
                     vwTwOtherIds = "0x050b(spd=$rawSpd,rpm=$rawRpm)"
                     if (hasRpm || hasSpd) {
                         updateReal { cur ->
@@ -171,14 +179,16 @@ class TopwayCanRepository(
                                 (data[11].toInt() and 0xFF)
                             val fuelLiters = (data[12].toInt() and 0xFF).toFloat()
 
-                            if (odoKm > 0) {
-                                hasValidCanOdometer = true
-                            }
+                            if (odoKm > 0) hasValidCanOdometer = true
+                            if (rpm > 0) lastVw41NonZeroRpmMs = now
+                            if (speedKmh > 0) lastVw41NonZeroSpeedMs = now
+
                             val rawHex = data.joinToString("") { "%02X".format(it) }
                             vwTwLastInfo = "rpm=$rpm spd=$speedKmh odo=$odoKm V=%.2f T=%.1fC fuel=%.0fL [%s]"
                                 .format(volts, ambientC, fuelLiters, rawHex)
 
-                            val prefer050bRpm = (now - lastRpm050bMs) < 3_500L && rpm == 0
+                            // Do NOT overwrite live RPM from 0x050b or CarServiceAidl with 0 from 0x41!
+                            val hasFreshExternalRpm = ((now - lastRpm050bMs) < 3_500L) || ((now - lastAidlRpmMs) < 3_500L)
                             updateReal { cur ->
                                 val estimatedRange = if (cur.rangeKm > 0f) {
                                     cur.rangeKm
@@ -187,10 +197,20 @@ class TopwayCanRepository(
                                 } else {
                                     cur.rangeKm
                                 }
+                                val nextRpm = when {
+                                    rpm > 0 -> rpm.coerceIn(0, 8500)
+                                    hasFreshExternalRpm -> cur.rpm
+                                    else -> 0
+                                }
+                                val nextSpeed = when {
+                                    speedKmh > 0 -> speedKmh
+                                    (now - lastRpm050bMs) < 3_500L -> cur.speedKmh
+                                    else -> speedKmh
+                                }
                                 cur.copy(
                                     isConnected = true,
-                                    rpm = if (prefer050bRpm) cur.rpm else rpm.coerceIn(0, 8500),
-                                    speedKmh = speedKmh,
+                                    rpm = nextRpm,
+                                    speedKmh = nextSpeed,
                                     batteryVoltage = if (volts in 5f..20f) volts else cur.batteryVoltage,
                                     batteryVoltageUnit = "V",
                                     ambientTempC = if (ambientC in -40f..80f) ambientC else cur.ambientTempC,
@@ -424,18 +444,23 @@ class TopwayCanRepository(
         override fun onEngine_Speed(mEngine_Speed: Int) {
             callbackHits++
             if (mEngine_Speed >= 0) {
+                lastAidlRpmMs = System.currentTimeMillis()
                 updateReal { it.copy(rpm = mEngine_Speed.coerceIn(0, 8500)) }
             }
         }
 
         override fun onWater_Temp(mWater_Temp: Int, mUnit: String?) {
             callbackHits++
-            if (mWater_Temp != -1 && mWater_Temp > -40 && mWater_Temp < 200) {
-                updateReal {
-                    it.copy(
-                        coolantTempC = mWater_Temp,
-                        coolantTempUnit = mUnit?.ifBlank { "°C" } ?: "°C"
-                    )
+            if (mWater_Temp != -1 && mWater_Temp > -40 && mWater_Temp < 300) {
+                val isFahrenheit = mUnit?.contains("F", ignoreCase = true) == true
+                val tempC = if (isFahrenheit) ((mWater_Temp - 32) * 5 / 9) else mWater_Temp
+                if (tempC in -39..180) {
+                    updateReal {
+                        it.copy(
+                            coolantTempC = tempC,
+                            coolantTempUnit = "°C"
+                        )
+                    }
                 }
             }
         }
@@ -773,14 +798,22 @@ class TopwayCanRepository(
             val opened = vwTwUtil.open(VW_CAN_CHANNELS)
             if (opened) {
                 vwTwUtil.addHandler(VW_TW_HANDLER_NAME, vwTwHandler)
-                Log.i(TAG, "Direct VW CAN TWUtil (0x0501) opened successfully")
+                // Exact command verified in com.tw.carinfoservice Lc/b/a/h/b;.u0(true):
+                // Enables live 0x050b (arg2=RPM, arg1=Speed) streaming from the TS10 MCU!
+                vwTwUtil.write(VW_CAN_ENGINE_SPEED_WHAT, 3, 0)
+                Log.i(TAG, "Direct VW CAN TWUtil (0x0501 + 0x050b) opened successfully")
             }
         }
         if (vwTwUtil.isOpened && vwTwPollingJob?.isActive != true) {
             vwTwPollingJob = scope.launch {
+                var cycle = 0
                 while (isActive) {
                     if (!simulatorEnabled) {
+                        if (cycle % 3 == 0) {
+                            vwTwUtil.write(VW_CAN_ENGINE_SPEED_WHAT, 3, 0)
+                        }
                         requestVwCanFrames()
+                        cycle++
                     }
                     delay(VW_TW_POLL_INTERVAL_MS)
                 }
@@ -864,13 +897,13 @@ class TopwayCanRepository(
         val speedRaw = extractTopwayInt(speedArr)
         val rpmRaw = safeCall { aidl.engine_Speed } ?: -1
         val waterArr = safeCall { aidl.water_Temp }
-        val waterRaw = extractTopwayFloat(waterArr)
+        val waterRaw = extractTopwayTempC(waterArr)
         val mileageArr = safeCall { aidl.total_Mileage }
         val mileageRaw = extractTopwayInt(mileageArr)
         val ambientArr = safeCall { aidl.ambient_Temp }
-        val ambientRaw = extractTopwayFloat(ambientArr)
+        val ambientRaw = extractTopwayTempC(ambientArr)
         val oilTempArr = safeCall { aidl.engine_Oil_Temp }
-        val oilTempRaw = extractTopwayFloat(oilTempArr)
+        val oilTempRaw = extractTopwayTempC(oilTempArr)
         val doorMask = safeCall { aidl.door } ?: -1
 
         val voltageRaw = safeCall { aidl.electricVoltage } ?: -1f
@@ -898,9 +931,14 @@ class TopwayCanRepository(
         }
 
         val now = System.currentTimeMillis()
+        if (rpmRaw > 0) {
+            lastAidlRpmMs = now
+        }
         val canUseDoorMask = doorMask >= 0 && (now - lastDoorCallbackMs > 2_000L)
         val canUsePolledTurns = (now - lastTurnCallbackMs > 1_200L)
         val vwTwFresh = (now - lastVwTwPacketMs) < 5_000L
+        val hasFreshDirectRpm = ((now - lastRpm050bMs) < 3_000L) || ((now - lastVw41NonZeroRpmMs) < 3_000L)
+        val hasFreshDirectSpeed = ((now - lastRpm050bMs) < 3_000L) || ((now - lastVw41NonZeroSpeedMs) < 3_000L)
 
         val effectiveVoltage = when {
             isValidFloat(voltageRaw) && voltageRaw > 0f -> voltageRaw
@@ -924,14 +962,27 @@ class TopwayCanRepository(
                 Triple(current.leftTurnSignal, current.rightTurnSignal, current.hazardLights)
             }
 
+            // NEVER discard live CarServiceAidl RPM/Speed just because 0x0501/0x41 odometer is active!
+            val nextRpm = when {
+                rpmRaw > 0 -> rpmRaw.coerceIn(0, 8500)
+                rpmRaw == 0 && !hasFreshDirectRpm -> 0
+                else -> current.rpm
+            }
+            val nextSpeed = when {
+                speedRaw > 0 -> speedRaw.coerceIn(0, 260)
+                speedRaw == 0 && !hasFreshDirectSpeed -> 0
+                else -> current.speedKmh
+            }
+            val nextCoolant = if (waterRaw != null && (waterRaw != 0f || current.coolantTempC == 0)) {
+                waterRaw.roundToInt().coerceIn(-39, 180)
+            } else {
+                current.coolantTempC
+            }
+
             current.copy(
-                speedKmh = if (!vwTwFresh && speedRaw >= 0) speedRaw.coerceIn(0, 260) else current.speedKmh,
-                rpm = if (!vwTwFresh && rpmRaw >= 0) rpmRaw.coerceIn(0, 8500) else current.rpm,
-                coolantTempC = if (isValidFloat(waterRaw) && waterRaw > -40f && waterRaw < 200f) {
-                    waterRaw.toInt()
-                } else {
-                    current.coolantTempC
-                },
+                speedKmh = nextSpeed,
+                rpm = nextRpm,
+                coolantTempC = nextCoolant,
                 odometerKm = if (!vwTwFresh && mileageRaw > 0) {
                     mileageRaw.toDouble()
                 } else if (!hasValidCanOdometer) {
@@ -940,12 +991,12 @@ class TopwayCanRepository(
                     current.odometerKm
                 },
                 isUsingOdometerFallback = !hasValidCanOdometer,
-                ambientTempC = if (!vwTwFresh && isValidFloat(ambientRaw) && ambientRaw > -50f && ambientRaw < 85f) {
+                ambientTempC = if (!vwTwFresh && ambientRaw != null && ambientRaw in -45f..80f) {
                     ambientRaw
                 } else {
                     current.ambientTempC
                 },
-                oilTempC = if (isValidFloat(oilTempRaw) && oilTempRaw > -40f && oilTempRaw < 220f) {
+                oilTempC = if (oilTempRaw != null && oilTempRaw in -39f..220f && (oilTempRaw != 0f || current.oilTempC == null)) {
                     oilTempRaw
                 } else {
                     current.oilTempC
@@ -985,7 +1036,7 @@ class TopwayCanRepository(
         _canDebugSummary.value = buildString {
             append(buildVwCanStatusPrefix("AIDL OK(cb=$callbackHits)"))
             append(" | spd=${speedArr?.contentToString()} rpm=$rpmRaw ")
-            append("water=${waterArr?.contentToString()} odo=${mileageArr?.contentToString()} ")
+            append("water=${waterArr?.contentToString()} oil=${oilTempArr?.contentToString()} odo=${mileageArr?.contentToString()} ")
             append("turn=$turnSignalRaw(L=$leftTurnRaw,R=$rightTurnRaw)")
             if (lastExpandKeys.isNotBlank()) append(" $lastExpandKeys")
         }
@@ -1003,13 +1054,25 @@ class TopwayCanRepository(
         return v0
     }
 
-    private fun extractTopwayFloat(arr: FloatArray?): Float {
-        if (arr == null || arr.isEmpty()) return -1f
+    /**
+     * Decodes Topway `x0(id)` 3-element temperature arrays (`float[3]`):
+     * - Water Temp (`id=12`): `[temp, -1/0, unitCode]`
+     * - Ambient/Oil Temp (`id=13/14`): `[0f, temp, unitCode]`
+     * Automatically converts °F -> °C when `unitCode == 2f`.
+     */
+    private fun extractTopwayTempC(arr: FloatArray?): Float? {
+        if (arr == null || arr.isEmpty()) return null
         val v0 = arr[0]
-        if (arr.size >= 2 && (v0 == 0f || v0 == 1f) && arr[1] > 1f) {
-            return arr[1]
+        val v1 = if (arr.size >= 2) arr[1] else -1f
+        val unitCode = if (arr.size >= 3) arr[2] else 1f
+        val raw = when {
+            isValidFloat(v0) && v0 != 0f && v0 in -45f..260f -> v0
+            isValidFloat(v1) && v1 != 0f && v1 in -45f..260f -> v1
+            isValidFloat(v0) && v0 == 0f && (!isValidFloat(v1) || v1 == 0f) -> 0f
+            else -> return null
         }
-        return v0
+        val tempC = if (unitCode == 2f) ((raw - 32f) * 5f / 9f) else raw
+        return if (tempC in -45f..220f) tempC else null
     }
 
     private fun applyTurnSignalCode(code: Int) {

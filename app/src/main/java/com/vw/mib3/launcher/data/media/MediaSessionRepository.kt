@@ -735,6 +735,55 @@ class MediaSessionRepository(
 
         currentTrackFetchJob = scope.launch {
             val existing = trackCacheDao.getByKey(trackKey)
+            val existingMp4 = existing?.localFilePath?.takeIf {
+                existing.status == TrackCacheStatus.CACHED && it.isNotBlank() && File(it).exists()
+            }
+            val existingJpg = existing?.staticCoverLocalPath?.takeIf {
+                it.isNotBlank() && File(it).exists()
+            }
+
+            if (existingMp4 != null || existingJpg != null) {
+                // Exact hit in permanent offline cache!
+                applyCachedArtworkToState(trackKey, existingMp4, existingJpg)
+                return@launch
+            }
+
+            // Cross-source offline fuzzy match!
+            // Matches tracks downloaded while on Spotify (e.g. "Bad Bunny, Feid") when played offline
+            // over Bluetooth/ZLink (e.g. "Bad Bunny" or "Bluetooth Audio" or "(feat. ...)").
+            val allCached = trackCacheDao.getAllCachedTracks()
+            val fuzzyMatch = TrackCacheEntity.findBestOfflineMatch(
+                title = title,
+                artist = effectiveArtist,
+                album = album,
+                cachedEntries = allCached
+            )
+            if (fuzzyMatch != null) {
+                val matchedMp4 = fuzzyMatch.localFilePath?.takeIf {
+                    fuzzyMatch.status == TrackCacheStatus.CACHED && it.isNotBlank() && File(it).exists()
+                }
+                val matchedJpg = fuzzyMatch.staticCoverLocalPath?.takeIf {
+                    it.isNotBlank() && File(it).exists()
+                }
+                if (matchedMp4 != null || matchedJpg != null) {
+                    Log.i(TAG, "Offline fuzzy cache HIT: '$effectiveArtist - $title' -> '${fuzzyMatch.artist} - ${fuzzyMatch.title}'")
+                    applyCachedArtworkToState(trackKey, matchedMp4, matchedJpg)
+                    // Save direct alias under current trackKey so next lookup is instant O(1)
+                    trackCacheDao.upsert(
+                        TrackCacheEntity(
+                            trackKey = trackKey,
+                            title = title.trim(),
+                            artist = effectiveArtist,
+                            album = album.trim(),
+                            status = if (matchedMp4 != null) TrackCacheStatus.CACHED else TrackCacheStatus.STATIC_ONLY,
+                            localFilePath = matchedMp4,
+                            staticCoverLocalPath = matchedJpg
+                        )
+                    )
+                    return@launch
+                }
+            }
+
             val needsFetch = when {
                 existing == null -> {
                     trackCacheDao.insertIfAbsent(
@@ -750,29 +799,10 @@ class MediaSessionRepository(
                     )
                     true
                 }
-                existing.status == TrackCacheStatus.CACHED -> {
-                    val mp4Ok = !existing.localFilePath.isNullOrBlank() && File(existing.localFilePath).exists()
-                    val jpgOk = !existing.staticCoverLocalPath.isNullOrBlank() && File(existing.staticCoverLocalPath).exists()
-                    if (mp4Ok) {
-                        applyCachedArtworkToState(trackKey, existing.localFilePath, if (jpgOk) existing.staticCoverLocalPath else null)
-                        false
-                    } else if (jpgOk) {
-                        applyCachedArtworkToState(trackKey, null, existing.staticCoverLocalPath)
-                        false
-                    } else {
-                        trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.PENDING, null, null)
-                        true
-                    }
-                }
-                existing.status == TrackCacheStatus.STATIC_ONLY -> {
-                    val jpgOk = !existing.staticCoverLocalPath.isNullOrBlank() && File(existing.staticCoverLocalPath).exists()
-                    if (jpgOk) {
-                        applyCachedArtworkToState(trackKey, null, existing.staticCoverLocalPath)
-                        false
-                    } else {
-                        trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.PENDING, null, null)
-                        true
-                    }
+                existing.status == TrackCacheStatus.CACHED || existing.status == TrackCacheStatus.STATIC_ONLY -> {
+                    // Files were deleted or missing on disk -> re-queue
+                    trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.PENDING, null, null)
+                    true
                 }
                 existing.status == TrackCacheStatus.PENDING -> true
                 else -> false
@@ -780,7 +810,6 @@ class MediaSessionRepository(
 
             if (needsFetch) {
                 if (hasInternetNow()) {
-                    // Fetch the CURRENT track immediately without waiting behind older queued items!
                     val target = trackCacheDao.getByKey(trackKey) ?: TrackCacheEntity(
                         trackKey = trackKey,
                         title = title.trim(),
@@ -789,10 +818,8 @@ class MediaSessionRepository(
                         status = TrackCacheStatus.PENDING
                     )
                     fetchAndPersistSingleTrack(target)
-                    // Also drain any other offline-queued tracks in background
                     syncAllPendingTracksImmediatelyIfOnline()
                 } else {
-                    // Offline: stay PENDING in Room database + schedule WorkManager auto-sync
                     MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
                 }
             }
@@ -807,7 +834,9 @@ class MediaSessionRepository(
                 val jpgPath = entry.staticCoverLocalPath?.takeIf {
                     it.isNotBlank() && File(it).exists()
                 }
-                applyCachedArtworkToState(trackKey, mp4Path, jpgPath)
+                if (mp4Path != null || jpgPath != null) {
+                    applyCachedArtworkToState(trackKey, mp4Path, jpgPath)
+                }
             }
         }
     }

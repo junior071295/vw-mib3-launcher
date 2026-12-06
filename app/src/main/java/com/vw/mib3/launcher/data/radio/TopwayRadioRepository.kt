@@ -296,6 +296,7 @@ class TopwayRadioRepository(
         twUtil.write(MSG_SOURCE, 0xFF)
         twUtil.write(MSG_RADIO_RDS_RT, 0)
         twUtil.write(MSG_RADIO_STATE, 0xFF)
+        twUtil.write(MSG_RADIO_RDS_FLAG, 1, 1)
         twUtil.write(MSG_RADIO_RDS_FLAG, 0xFF)
     }
 
@@ -310,6 +311,11 @@ class TopwayRadioRepository(
                 queryRadioHardwareStatus()
                 radioHandler.postDelayed({ queryRadioHardwareStatus() }, 350L)
             }
+        }
+        // Pre-warm GPS/city location cache in background so station lookup is instant!
+        scope.launch {
+            logoFetcher.resolveGeoContextIfNeeded()
+            updateDebug()
         }
         updateDebug()
         if (hasInternetNow()) {
@@ -343,6 +349,8 @@ class TopwayRadioRepository(
         } else {
             commandRepository.radioOpenChannel(_radioState.value.formattedFrequency)
         }
+        val cur = _radioState.value
+        resolveStationLogoForCurrent(cur.band, cur.frequencyRaw, cur.rdsPsName)
         updateDebug()
     }
 
@@ -556,10 +564,20 @@ class TopwayRadioRepository(
                     frequencyRaw = entry.frequencyKhzOr10Khz
                 )) {
                     is RadioLogoResult.Success -> {
-                        radioCacheDao.updateStatus(entry.stationKey, RadioCacheStatus.CACHED, outcome.localFilePath)
+                        radioCacheDao.updateResolvedStation(
+                            stationKey = entry.stationKey,
+                            status = RadioCacheStatus.CACHED,
+                            localPath = outcome.localFilePath,
+                            resolvedName = outcome.resolvedStationName
+                        )
                     }
                     is RadioLogoResult.Unavailable -> {
-                        radioCacheDao.updateStatus(entry.stationKey, RadioCacheStatus.UNAVAILABLE, null)
+                        radioCacheDao.updateResolvedStation(
+                            stationKey = entry.stationKey,
+                            status = RadioCacheStatus.UNAVAILABLE,
+                            localPath = null,
+                            resolvedName = null
+                        )
                     }
                     is RadioLogoResult.TransientError -> {
                         MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
@@ -569,59 +587,121 @@ class TopwayRadioRepository(
         }
     }
 
+    private fun isMeaningfulStationName(name: String?): Boolean {
+        val trimmed = name?.trim().orEmpty()
+        if (trimmed.length < 3) return false
+        return !trimmed.matches(Regex("^\\d+([.,]\\d+)?\\s*(fm|am|mhz|khz)?$", RegexOption.IGNORE_CASE))
+    }
+
     /**
-     * Resolves station logo strictly offline-first from Room (`RadioStationCacheEntity`) and queues
-     * `PENDING` when offline so it downloads automatically as soon as internet connects.
+     * Resolves station name & logo strictly offline-first from Room (`RadioStationCacheEntity`) by
+     * GPS city + frequency (e.g. `101.7 FM` + `Aguascalientes` -> `"Magia 101"` + HD logo).
+     * When online, resolves the CURRENT frequency immediately without waiting behind older queued items;
+     * when offline, queues `PENDING` in Room to auto-sync once internet returns.
      */
     private fun resolveStationLogoForCurrent(band: String, freqRaw: Int, rdsName: String) {
+        if (freqRaw <= 0) return
         val cleanBand = if (band.uppercase(Locale.US).startsWith("AM")) "AM" else "FM"
-        val key = RadioStationCacheEntity.buildKey(cleanBand, freqRaw, rdsName)
+        val lastGeo = logoFetcher.getLastKnownGeoContext()
+        val keyHint = rdsName.ifBlank { lastGeo.displayRegion }
+        val key = RadioStationCacheEntity.buildKey(cleanBand, freqRaw, keyHint)
         logoObserverJob?.cancel()
 
         scope.launch {
             val existing = radioCacheDao.getByKey(key)
                 ?: radioCacheDao.getLatestCachedByFrequency(cleanBand, freqRaw)
 
-            if (existing != null && existing.status == RadioCacheStatus.CACHED && !existing.logoLocalPath.isNullOrBlank()) {
-                val file = File(existing.logoLocalPath)
-                if (file.exists()) {
-                    val bmp = BitmapFactory.decodeFile(file.absolutePath)
-                    if (bmp != null) {
-                        _radioState.update { it.copy(stationLogoBitmap = bmp) }
-                        return@launch
+            if (existing != null && existing.status == RadioCacheStatus.CACHED) {
+                val bmp = existing.logoLocalPath
+                    ?.takeIf { it.isNotBlank() && File(it).exists() }
+                    ?.let { BitmapFactory.decodeFile(it) }
+                val savedName = existing.stationName.takeIf { isMeaningfulStationName(it) }
+                if (_radioState.value.frequencyRaw == freqRaw) {
+                    _radioState.update { cur ->
+                        cur.copy(
+                            stationLogoBitmap = bmp ?: cur.stationLogoBitmap,
+                            rdsPsName = cur.rdsPsName.ifBlank { savedName.orEmpty() }
+                        )
                     }
+                    if (!savedName.isNullOrBlank()) {
+                        updatePresetLabelIfMatched(freqRaw, savedName)
+                    }
+                    updateDebug()
                 }
+                if (bmp != null && !savedName.isNullOrBlank()) return@launch
             } else {
                 _radioState.update { it.copy(stationLogoBitmap = null) }
             }
 
-            if (rdsName.isNotBlank() || freqRaw > 0) {
-                radioCacheDao.insertIfAbsent(
-                    RadioStationCacheEntity(
-                        stationKey = key,
-                        frequencyKhzOr10Khz = freqRaw,
-                        band = cleanBand,
-                        stationName = rdsName.ifBlank { RadioState.formatFrequency(cleanBand, freqRaw) },
-                        status = RadioCacheStatus.PENDING,
-                        logoLocalPath = null
-                    )
+            radioCacheDao.insertIfAbsent(
+                RadioStationCacheEntity(
+                    stationKey = key,
+                    frequencyKhzOr10Khz = freqRaw,
+                    band = cleanBand,
+                    stationName = rdsName.ifBlank { RadioState.formatFrequency(cleanBand, freqRaw) },
+                    status = RadioCacheStatus.PENDING,
+                    logoLocalPath = null
                 )
-                if (hasInternetNow()) {
-                    syncPendingRadioLogosIfOnline()
-                } else {
-                    MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
+            )
+
+            if (hasInternetNow()) {
+                // Immediately resolve THIS frequency by GPS city + frequency!
+                when (val outcome = logoFetcher.fetchAndCacheStationLogo(
+                    stationKey = key,
+                    stationName = rdsName,
+                    band = cleanBand,
+                    frequencyRaw = freqRaw
+                )) {
+                    is RadioLogoResult.Success -> {
+                        radioCacheDao.updateResolvedStation(
+                            stationKey = key,
+                            status = RadioCacheStatus.CACHED,
+                            localPath = outcome.localFilePath,
+                            resolvedName = outcome.resolvedStationName
+                        )
+                        val bmp = outcome.localFilePath
+                            ?.takeIf { File(it).exists() }
+                            ?.let { BitmapFactory.decodeFile(it) }
+                        val resolvedName = outcome.resolvedStationName?.takeIf { isMeaningfulStationName(it) }
+                        if (_radioState.value.frequencyRaw == freqRaw) {
+                            _radioState.update { cur ->
+                                cur.copy(
+                                    stationLogoBitmap = bmp ?: cur.stationLogoBitmap,
+                                    rdsPsName = cur.rdsPsName.ifBlank { resolvedName.orEmpty() }
+                                )
+                            }
+                            if (!resolvedName.isNullOrBlank()) {
+                                updatePresetLabelIfMatched(freqRaw, resolvedName)
+                            }
+                            updateDebug()
+                        }
+                    }
+                    is RadioLogoResult.Unavailable -> {
+                        radioCacheDao.updateResolvedStation(key, RadioCacheStatus.UNAVAILABLE, null, null)
+                    }
+                    is RadioLogoResult.TransientError -> {
+                        MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+                    }
                 }
+                syncPendingRadioLogosIfOnline()
+            } else {
+                MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = false)
             }
         }
 
         logoObserverJob = scope.launch {
             radioCacheDao.observeByKey(key).collect { entry ->
-                val path = entry?.logoLocalPath
-                if (entry?.status == RadioCacheStatus.CACHED && !path.isNullOrBlank() && File(path).exists()) {
-                    val bmp = BitmapFactory.decodeFile(path)
-                    if (bmp != null && _radioState.value.frequencyRaw == freqRaw) {
-                        _radioState.update { it.copy(stationLogoBitmap = bmp) }
-                    }
+                if (entry == null || entry.status != RadioCacheStatus.CACHED) return@collect
+                if (_radioState.value.frequencyRaw != freqRaw) return@collect
+                val bmp = entry.logoLocalPath
+                    ?.takeIf { it.isNotBlank() && File(it).exists() }
+                    ?.let { BitmapFactory.decodeFile(it) }
+                val resolvedName = entry.stationName.takeIf { isMeaningfulStationName(it) }
+                _radioState.update { cur ->
+                    cur.copy(
+                        stationLogoBitmap = bmp ?: cur.stationLogoBitmap,
+                        rdsPsName = cur.rdsPsName.ifBlank { resolvedName.orEmpty() }
+                    )
                 }
             }
         }
@@ -832,9 +912,11 @@ class TopwayRadioRepository(
 
     private fun updateDebug() {
         val s = _radioState.value
+        val geo = logoFetcher.getLastKnownGeoContext()
         _radioDebug.value = buildString {
             append(if (twUtil.isOpened) "Radio TWUtil(1) OK" else "Radio TWUtil OFF (${twUtil.lastError ?: "N/A"})")
             append(" | pkts=$radioPacketCount src=$lastSourceCode 401=$lastRaw401")
+            if (geo.displayRegion.isNotBlank()) append(" GPS=${geo.displayRegion}")
             append(" | ${s.band} ${s.formattedFrequency}")
             if (s.rdsPsName.isNotBlank()) append(" PS='${s.rdsPsName}'")
             if (s.rdsRadioText.isNotBlank()) append(" RT='${s.rdsRadioText.take(28)}'")
