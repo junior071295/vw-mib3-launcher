@@ -45,39 +45,16 @@ class MotionArtworkWorker(
             Log.i(TAG, "Processing ${pendingTracks.size} pending Apple Music animated/static covers")
             for (track in pendingTracks) {
                 if (isStopped) break
-                when (val outcome = motionFetcher.fetchAndCache(
+                val outcome = motionFetcher.fetchAndCache(
                     trackKey = track.trackKey,
                     title = track.title,
                     artist = track.artist,
                     album = track.album
-                )) {
-                    is MotionArtworkResult.AnimatedAndStatic -> {
-                        trackDao.updateArtwork(
-                            trackKey = track.trackKey,
-                            status = TrackCacheStatus.CACHED,
-                            localFilePath = outcome.motionFilePath,
-                            staticCoverLocalPath = outcome.staticCoverPath
-                        )
-                    }
-                    is MotionArtworkResult.StaticOnly -> {
-                        trackDao.updateArtwork(
-                            trackKey = track.trackKey,
-                            status = TrackCacheStatus.STATIC_ONLY,
-                            localFilePath = null,
-                            staticCoverLocalPath = outcome.staticCoverPath
-                        )
-                    }
-                    is MotionArtworkResult.Unavailable -> {
-                        trackDao.updateArtwork(
-                            trackKey = track.trackKey,
-                            status = TrackCacheStatus.UNAVAILABLE,
-                            localFilePath = null,
-                            staticCoverLocalPath = null
-                        )
-                    }
-                    is MotionArtworkResult.TransientError -> {
-                        hadTransientError = true
-                    }
+                )
+                if (outcome is MotionArtworkResult.TransientError) {
+                    hadTransientError = true
+                } else {
+                    MotionArtworkFetcher.persistAndIndexAlbum(trackDao, track.trackKey, outcome)
                 }
             }
         }

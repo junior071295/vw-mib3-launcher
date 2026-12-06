@@ -173,10 +173,11 @@ data class TrackCacheEntity(
                 }
 
                 val accepted = when {
-                    // Both sides have real artist: require strong artist OR album match
+                    // Both sides have real artist: strong title+artist OR title+album OR exact album+artist link
                     artistSim >= 0.0 -> (titleSim >= 0.80 && artistSim >= 0.65) ||
                         (titleSim >= 0.92 && artistSim >= 0.45) ||
-                        (titleSim >= 0.85 && albumSim >= 0.78)
+                        (titleSim >= 0.85 && albumSim >= 0.78) ||
+                        (albumSim >= 0.88 && artistSim >= 0.70)
                     // One side has placeholder/missing artist (e.g. Bluetooth 0x9f00): require very strong title match
                     else -> titleSim >= 0.88
                 }
@@ -185,8 +186,8 @@ data class TrackCacheEntity(
                 var score = titleSim * 60.0
                 if (artistSim >= 0.0) score += artistSim * 35.0
                 if (albumSim >= 0.0) score += albumSim * 15.0
-                // Prefer animated MP4 over static-only when similarity is comparable
-                if (hasMp4) score += 6.0
+                // Strongly prefer animated Apple Music MP4 over static-only cover whenever available!
+                if (hasMp4) score += 25.0
 
                 if (score > bestScore) {
                     bestScore = score

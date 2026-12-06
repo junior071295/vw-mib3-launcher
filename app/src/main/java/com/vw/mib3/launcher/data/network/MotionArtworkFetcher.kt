@@ -3,7 +3,9 @@ package com.vw.mib3.launcher.data.network
 import android.content.Context
 import android.util.Log
 import com.google.gson.annotations.SerializedName
+import com.vw.mib3.launcher.data.db.TrackCacheDao
 import com.vw.mib3.launcher.data.db.TrackCacheEntity
+import com.vw.mib3.launcher.data.db.TrackCacheStatus
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import retrofit2.Retrofit
@@ -42,16 +44,34 @@ interface ItunesCatalogApi {
         @Query("limit") limit: Int = 15,
         @Query("country") country: String? = null
     ): ItunesSearchResponse
+
+    @GET("lookup")
+    suspend fun lookupAlbumTracks(
+        @Query("id") collectionId: Long,
+        @Query("entity") entity: String = "song",
+        @Query("limit") limit: Int = 200,
+        @Query("country") country: String? = "MX"
+    ): ItunesSearchResponse
 }
+
+data class IndexedAlbumTrack(
+    val title: String,
+    val artist: String,
+    val album: String
+)
 
 sealed class MotionArtworkResult {
     data class AnimatedAndStatic(
         val motionFilePath: String,
-        val staticCoverPath: String?
+        val staticCoverPath: String?,
+        val resolvedAlbum: String = "",
+        val albumTracks: List<IndexedAlbumTrack> = emptyList()
     ) : MotionArtworkResult()
 
     data class StaticOnly(
-        val staticCoverPath: String
+        val staticCoverPath: String,
+        val resolvedAlbum: String = "",
+        val albumTracks: List<IndexedAlbumTrack> = emptyList()
     ) : MotionArtworkResult()
 
     data object Unavailable : MotionArtworkResult()
@@ -108,6 +128,95 @@ class MotionArtworkFetcher(private val context: Context) {
         )
         private val RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
         private val EXT_X_MAP_URI_REGEX = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Persists the fetched cover for `trackKey` AND indexes every track belonging to the same album
+         * in `track_artwork_cache` pointing to the shared `.mp4` / `.jpg` file on disk.
+         * ALWAYS gives priority to animated `.mp4` (`CACHED`): upgrades any existing `STATIC_ONLY` /
+         * `PENDING` / `UNAVAILABLE` sibling track to animated, and NEVER downgrades an animated track to static!
+         */
+        suspend fun persistAndIndexAlbum(
+            dao: TrackCacheDao,
+            trackKey: String,
+            outcome: MotionArtworkResult
+        ) {
+            when (outcome) {
+                is MotionArtworkResult.AnimatedAndStatic -> {
+                    dao.updateArtwork(
+                        trackKey = trackKey,
+                        status = TrackCacheStatus.CACHED,
+                        localFilePath = outcome.motionFilePath,
+                        staticCoverLocalPath = outcome.staticCoverPath
+                    )
+                    for (sibling in outcome.albumTracks) {
+                        val sibKey = TrackCacheEntity.buildKey(sibling.artist, sibling.title)
+                        if (sibKey == trackKey) continue
+                        // Always upsert/upgrade sibling track to ANIMATED cover!
+                        dao.upsert(
+                            TrackCacheEntity(
+                                trackKey = sibKey,
+                                title = sibling.title,
+                                artist = sibling.artist,
+                                album = sibling.album,
+                                status = TrackCacheStatus.CACHED,
+                                localFilePath = outcome.motionFilePath,
+                                staticCoverLocalPath = outcome.staticCoverPath
+                            )
+                        )
+                    }
+                }
+
+                is MotionArtworkResult.StaticOnly -> {
+                    val cur = dao.getByKey(trackKey)
+                    val curHasAnimated = cur != null &&
+                        cur.status == TrackCacheStatus.CACHED &&
+                        !cur.localFilePath.isNullOrBlank() &&
+                        File(cur.localFilePath).exists()
+                    if (!curHasAnimated) {
+                        dao.updateArtwork(
+                            trackKey = trackKey,
+                            status = TrackCacheStatus.STATIC_ONLY,
+                            localFilePath = null,
+                            staticCoverLocalPath = outcome.staticCoverPath
+                        )
+                    }
+                    for (sibling in outcome.albumTracks) {
+                        val sibKey = TrackCacheEntity.buildKey(sibling.artist, sibling.title)
+                        if (sibKey == trackKey) continue
+                        val existing = dao.getByKey(sibKey)
+                        val existingHasAnimated = existing != null &&
+                            existing.status == TrackCacheStatus.CACHED &&
+                            !existing.localFilePath.isNullOrBlank() &&
+                            File(existing.localFilePath).exists()
+                        // Never downgrade an animated cover to static!
+                        if (!existingHasAnimated) {
+                            dao.upsert(
+                                TrackCacheEntity(
+                                    trackKey = sibKey,
+                                    title = sibling.title,
+                                    artist = sibling.artist,
+                                    album = sibling.album,
+                                    status = TrackCacheStatus.STATIC_ONLY,
+                                    localFilePath = null,
+                                    staticCoverLocalPath = outcome.staticCoverPath
+                                )
+                            )
+                        }
+                    }
+                }
+
+                is MotionArtworkResult.Unavailable -> {
+                    dao.updateArtwork(
+                        trackKey = trackKey,
+                        status = TrackCacheStatus.UNAVAILABLE,
+                        localFilePath = null,
+                        staticCoverLocalPath = null
+                    )
+                }
+
+                is MotionArtworkResult.TransientError -> Unit
+            }
+        }
     }
 
     private val okHttpClient: OkHttpClient by lazy {
@@ -128,6 +237,8 @@ class MotionArtworkFetcher(private val context: Context) {
     }
 
     private data class RankedCandidate(
+        val collectionId: Long?,
+        val collectionName: String?,
         val albumPageUrl: String?,
         val artworkUrl600: String?,
         val score: Double,
@@ -155,46 +266,95 @@ class MotionArtworkFetcher(private val context: Context) {
             )
             if (candidates.isEmpty()) return MotionArtworkResult.Unavailable
 
-            // 1. Always download & cache the 600x600 static HD cover from the highest-scoring match
-            var savedStaticPath: String? = null
-            for (cand in candidates.take(3)) {
-                val artUrl = cand.artworkUrl600 ?: continue
-                val imgFile = downloadStaticCover(trackKey, artUrl)
-                if (imgFile != null && imgFile.exists() && imgFile.length() > 1024L) {
-                    savedStaticPath = imgFile.absolutePath
-                    Log.i(TAG, "Cached 600x600 static cover for $trackKey (${cand.label}, score=${"%.1f".format(cand.score)})")
-                    break
-                }
-            }
-
-            // 2. Check top 3 distinct Apple Music album pages for an animated `.mp4` cover
-            val albumPages = candidates.mapNotNull { it.albumPageUrl }.distinct().take(3)
-            for (albumUrl in albumPages) {
+            // 1. Prioritize ANIMATED `.mp4` across top 5 distinct candidate albums!
+            //    When an animated album is found, reuse ONE shared file (`album_<collectionId>.mp4`)
+            //    and fetch the album's complete tracklist so EVERY track on that album gets animated art offline!
+            val animatedCandidates = candidates.filter { !it.albumPageUrl.isNullOrBlank() }.take(5)
+            for (cand in animatedCandidates) {
+                val albumUrl = cand.albumPageUrl ?: continue
                 val mp4Url = resolveMotionMp4FromAlbumPage(albumUrl)
                 if (!mp4Url.isNullOrBlank()) {
-                    val savedVideo = downloadMotionToCache(trackKey, mp4Url)
+                    val cacheKey = cand.collectionId?.let { "album_$it" } ?: trackKey
+                    val savedVideo = downloadMotionToCache(cacheKey, mp4Url)
                     if (savedVideo != null && savedVideo.exists() && savedVideo.length() > 4096L) {
-                        Log.i(TAG, "Cached Apple Music motion cover for $trackKey -> ${savedVideo.name} (${savedVideo.length()} bytes)")
+                        val staticPath = cand.artworkUrl600
+                            ?.let { downloadStaticCover(cacheKey, it) }
+                            ?.takeIf { it.exists() && it.length() > 1024L }
+                            ?.absolutePath
+                        val albumTracks = fetchAlbumTracklist(cand.collectionId, cand.collectionName)
+                        Log.i(
+                            TAG,
+                            "Cached animated cover for $trackKey -> ${savedVideo.name} (indexed ${albumTracks.size} album tracks)"
+                        )
                         return MotionArtworkResult.AnimatedAndStatic(
                             motionFilePath = savedVideo.absolutePath,
-                            staticCoverPath = savedStaticPath
+                            staticCoverPath = staticPath,
+                            resolvedAlbum = cand.collectionName.orEmpty(),
+                            albumTracks = albumTracks
                         )
                     }
                 }
             }
 
-            // 3. Fallback: no animated cover exists on Apple Music -> return cached static HD cover!
-            if (!savedStaticPath.isNullOrBlank()) {
-                MotionArtworkResult.StaticOnly(savedStaticPath)
-            } else {
-                MotionArtworkResult.Unavailable
+            // 2. Fallback: no animated cover exists -> download 600x600 static HD cover + index album tracklist!
+            for (cand in candidates.take(3)) {
+                val artUrl = cand.artworkUrl600 ?: continue
+                val cacheKey = cand.collectionId?.let { "album_$it" } ?: trackKey
+                val imgFile = downloadStaticCover(cacheKey, artUrl)
+                if (imgFile != null && imgFile.exists() && imgFile.length() > 1024L) {
+                    val albumTracks = fetchAlbumTracklist(cand.collectionId, cand.collectionName)
+                    Log.i(
+                        TAG,
+                        "Cached static cover for $trackKey (${cand.label}, indexed ${albumTracks.size} album tracks)"
+                    )
+                    return MotionArtworkResult.StaticOnly(
+                        staticCoverPath = imgFile.absolutePath,
+                        resolvedAlbum = cand.collectionName.orEmpty(),
+                        albumTracks = albumTracks
+                    )
+                }
             }
+
+            MotionArtworkResult.Unavailable
         } catch (e: java.io.IOException) {
             Log.w(TAG, "Network error fetching artwork for $trackKey: ${e.message}")
             MotionArtworkResult.TransientError(e.message ?: "Network error")
         } catch (e: Exception) {
             Log.w(TAG, "Failed fetching artwork for $trackKey", e)
             MotionArtworkResult.Unavailable
+        }
+    }
+
+    /**
+     * Fetches ALL songs belonging to `collectionId` via iTunes Lookup API (1 lightweight JSON request)
+     * so every track on the album is linked to the same cached cover file offline — even when
+     * Bluetooth/ZLink later reports only `(title, artist)` without an album name!
+     */
+    private suspend fun fetchAlbumTracklist(
+        collectionId: Long?,
+        fallbackAlbumName: String?
+    ): List<IndexedAlbumTrack> {
+        if (collectionId == null || collectionId <= 0L) return emptyList()
+        return try {
+            val response = itunesApi.lookupAlbumTracks(collectionId = collectionId, country = "MX")
+            val results = if (response.results.size > 1) {
+                response.results
+            } else {
+                itunesApi.lookupAlbumTracks(collectionId = collectionId, country = null).results
+            }
+            results.mapNotNull { item ->
+                val t = item.trackName?.trim().orEmpty()
+                val a = item.artistName?.trim().orEmpty()
+                val alb = item.collectionName?.trim().orEmpty().ifBlank { fallbackAlbumName.orEmpty() }
+                if (t.isNotBlank() && a.isNotBlank()) {
+                    IndexedAlbumTrack(title = t, artist = a, album = alb)
+                } else {
+                    null
+                }
+            }.distinctBy { TrackCacheEntity.buildKey(it.artist, it.title) }
+        } catch (e: Exception) {
+            Log.w(TAG, "Album tracklist lookup failed for collectionId=$collectionId: ${e.message}")
+            emptyList()
         }
     }
 
@@ -368,6 +528,8 @@ class MotionArtworkFetcher(private val context: Context) {
 
             val dedupKey = cleanAlbumUrl ?: artUrl600 ?: continue
             val candidate = RankedCandidate(
+                collectionId = item.collectionId,
+                collectionName = item.collectionName?.trim(),
                 albumPageUrl = cleanAlbumUrl,
                 artworkUrl600 = artUrl600,
                 score = score,

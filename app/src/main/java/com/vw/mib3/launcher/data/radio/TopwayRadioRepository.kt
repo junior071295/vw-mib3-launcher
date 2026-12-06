@@ -967,29 +967,11 @@ class TopwayRadioRepository(
 
             if (needsFetch) {
                 if (hasInternetNow()) {
-                    when (val res = motionFetcher.fetchAndCache(trackKey, title, artist, "")) {
-                        is MotionArtworkResult.AnimatedAndStatic -> {
-                            trackCacheDao.updateArtwork(
-                                trackKey = trackKey,
-                                status = TrackCacheStatus.CACHED,
-                                localFilePath = res.motionFilePath,
-                                staticCoverLocalPath = res.staticCoverPath
-                            )
-                        }
-                        is MotionArtworkResult.StaticOnly -> {
-                            trackCacheDao.updateArtwork(
-                                trackKey = trackKey,
-                                status = TrackCacheStatus.STATIC_ONLY,
-                                localFilePath = null,
-                                staticCoverLocalPath = res.staticCoverPath
-                            )
-                        }
-                        is MotionArtworkResult.Unavailable -> {
-                            trackCacheDao.updateArtwork(trackKey, TrackCacheStatus.UNAVAILABLE, null, null)
-                        }
-                        is MotionArtworkResult.TransientError -> {
-                            MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
-                        }
+                    val res = motionFetcher.fetchAndCache(trackKey, title, artist, "")
+                    if (res is MotionArtworkResult.TransientError) {
+                        MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+                    } else {
+                        MotionArtworkFetcher.persistAndIndexAlbum(trackCacheDao, trackKey, res)
                     }
                 } else {
                     MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)

@@ -756,35 +756,12 @@ class MediaSessionRepository(
     }
 
     private suspend fun fetchAndPersistSingleTrack(track: TrackCacheEntity) {
-        when (val outcome = motionFetcher.fetchAndCache(track.trackKey, track.title, track.artist, track.album)) {
-            is MotionArtworkResult.AnimatedAndStatic -> {
-                trackCacheDao.updateArtwork(
-                    trackKey = track.trackKey,
-                    status = TrackCacheStatus.CACHED,
-                    localFilePath = outcome.motionFilePath,
-                    staticCoverLocalPath = outcome.staticCoverPath
-                )
-            }
-            is MotionArtworkResult.StaticOnly -> {
-                trackCacheDao.updateArtwork(
-                    trackKey = track.trackKey,
-                    status = TrackCacheStatus.STATIC_ONLY,
-                    localFilePath = null,
-                    staticCoverLocalPath = outcome.staticCoverPath
-                )
-            }
-            is MotionArtworkResult.Unavailable -> {
-                trackCacheDao.updateArtwork(
-                    trackKey = track.trackKey,
-                    status = TrackCacheStatus.UNAVAILABLE,
-                    localFilePath = null,
-                    staticCoverLocalPath = null
-                )
-            }
-            is MotionArtworkResult.TransientError -> {
-                // Keep PENDING in Room so next online session retries!
-                MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
-            }
+        val outcome = motionFetcher.fetchAndCache(track.trackKey, track.title, track.artist, track.album)
+        if (outcome is MotionArtworkResult.TransientError) {
+            // Keep PENDING in Room so next online session retries!
+            MotionArtworkWorker.enqueueWifiOnlySync(context, replaceExisting = true)
+        } else {
+            MotionArtworkFetcher.persistAndIndexAlbum(trackCacheDao, track.trackKey, outcome)
         }
     }
 
