@@ -13,6 +13,9 @@
     <!-- In-place APK self-update permission (Android 8–10) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Discover all launchable apps for the automotive App Launcher tab -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <!-- Audio Visualizer API & Spatial DSP for reactive bottom crimson glow -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />

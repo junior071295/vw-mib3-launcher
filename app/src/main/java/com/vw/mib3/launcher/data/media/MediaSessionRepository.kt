@@ -333,9 +333,13 @@ class MediaSessionRepository(
         val controllers = latestControllers
         val projectionNotif = latestNotificationMedia
 
-        val sessionNames = controllers.map { it.packageName }.distinct().joinToString(", ")
+        val sessionDetails = controllers.joinToString(", ") { c ->
+            val st = c.playbackState?.state ?: -1
+            val keys = c.metadata?.keySet()?.size ?: 0
+            "${c.packageName}(st=$st,md=$keys)"
+        }
         _mediaDebugSummary.value =
-            "Sesiones(${controllers.size}): [$sessionNames] | Bridge: ${projectionNotif?.title ?: "ninguno"}"
+            "Sesiones(${controllers.size}): [$sessionDetails] | Bridge: ${projectionNotif?.title ?: "ninguno"}"
 
         val playingProjection = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && isControllerPlaying(it) && hasActiveMetadata(it)
@@ -351,6 +355,10 @@ class MediaSessionRepository(
 
         val pausedProjection = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && hasActiveMetadata(it)
+        }
+
+        val anyConnectedProjection = controllers.firstOrNull {
+            isProjectionPackage(it.packageName)
         }
 
         val pausedLocal = controllers.firstOrNull {
@@ -386,6 +394,13 @@ class MediaSessionRepository(
 
         if (pausedLocal != null) {
             attachAndSyncController(pausedLocal)
+            return
+        }
+
+        // Even when ZLink holds a MediaSession without forwarding phone metadata,
+        // stay attached so transport controls and connection status work live!
+        if (anyConnectedProjection != null) {
+            attachAndSyncController(anyConnectedProjection)
             return
         }
 
@@ -442,12 +457,20 @@ class MediaSessionRepository(
         val playback = controller.playbackState
         lastPlaybackState = playback
 
-        val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+        val pkg = controller.packageName.orEmpty()
+        val source = resolveSourceName(pkg)
+        val isProj = isProjectionPackage(pkg)
+
+        val rawTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
             ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
-            ?: "Sin reproducción activa"
+        val title = rawTitle ?: if (isProj) source else "Sin reproducción activa"
+
         val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
             ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
-            ?: resolveSourceName(controller.packageName.orEmpty())
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)?.takeIf { it.isNotBlank() }
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION)?.takeIf { it.isNotBlank() }
+            ?: if (isProj) "Conectado vía ZLink" else source
+
         val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
         val duration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
         val bitmap = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
@@ -456,8 +479,6 @@ class MediaSessionRepository(
 
         val isPlaying = playback?.state == PlaybackState.STATE_PLAYING
         val position = computeCurrentPositionMs(playback)
-        val pkg = controller.packageName.orEmpty()
-        val source = resolveSourceName(pkg)
 
         val previous = _nowPlaying.value
         val trackChanged = previous.title != title || previous.artist != artist
@@ -478,7 +499,7 @@ class MediaSessionRepository(
             )
         }
 
-        if (trackChanged && title != "Sin reproducción activa") {
+        if (trackChanged && !rawTitle.isNullOrBlank()) {
             handleNewTrackForMotionCache(title = title, artist = artist, album = album)
         }
     }

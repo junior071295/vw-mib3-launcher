@@ -32,7 +32,7 @@ import kotlinx.coroutines.launch
 enum class DockTab {
     INICIO,
     CLUSTER,
-    SERVICIOS,
+    APPS,
     AJUSTES
 }
 

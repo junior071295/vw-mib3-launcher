@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.outlined.CarRepair
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Smartphone
@@ -98,10 +98,10 @@ fun BottomDock(
                 modifier = Modifier.weight(1f)
             )
             DockItem(
-                label = "Servicios",
-                icon = Icons.Outlined.CarRepair,
-                selected = activeTab == DockTab.SERVICIOS,
-                onClick = { onSelectTab(DockTab.SERVICIOS) },
+                label = "Apps",
+                icon = Icons.Outlined.Apps,
+                selected = activeTab == DockTab.APPS,
+                onClick = { onSelectTab(DockTab.APPS) },
                 modifier = Modifier.weight(1f)
             )
             DockItem(

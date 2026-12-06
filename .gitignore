@@ -10,3 +10,4 @@
 .cxx
 *.jks
 *.keystore
+!app/keystore/vw-mib3-signing.jks

@@ -37,9 +37,9 @@ import com.vw.mib3.launcher.ui.components.AudioReactiveGlow
 import com.vw.mib3.launcher.ui.components.BottomDock
 import com.vw.mib3.launcher.ui.components.DotGridBackground
 import com.vw.mib3.launcher.ui.components.TopStatusBar
+import com.vw.mib3.launcher.ui.screens.AppsScreen
 import com.vw.mib3.launcher.ui.screens.ClusterScreen
 import com.vw.mib3.launcher.ui.screens.HomeScreen
-import com.vw.mib3.launcher.ui.screens.ServicesScreen
 import com.vw.mib3.launcher.ui.screens.SettingsScreen
 import com.vw.mib3.launcher.ui.theme.VwMib3Theme
 import com.vw.mib3.launcher.viewmodel.DockTab
@@ -261,8 +261,6 @@ private fun VwMib3LauncherRoot(
     val navigation by viewModel.navigationState.collectAsStateWithLifecycle()
     val systemStatus by viewModel.systemStatus.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val records by viewModel.maintenanceRecords.collectAsStateWithLifecycle()
-    val serviceFeedback by viewModel.serviceFeedback.collectAsStateWithLifecycle()
     val artworkCacheSummary by viewModel.artworkCacheSummary.collectAsStateWithLifecycle()
     val updateStatus by viewModel.updateStatus.collectAsStateWithLifecycle()
 
@@ -327,15 +325,7 @@ private fun VwMib3LauncherRoot(
                             onResetTrip = viewModel::resetTripOdometer
                         )
 
-                        DockTab.SERVICIOS -> ServicesScreen(
-                            telemetry = telemetry,
-                            serverUrl = settings.serverBaseUrl,
-                            records = records,
-                            feedbackMessage = serviceFeedback,
-                            onLogMaintenance = viewModel::logMaintenance,
-                            onRetrySync = viewModel::retryPendingMaintenanceSync,
-                            onDeleteRecord = viewModel::deleteMaintenanceRecord
-                        )
+                        DockTab.APPS -> AppsScreen()
 
                         DockTab.AJUSTES -> SettingsScreen(
                             settings = settings,

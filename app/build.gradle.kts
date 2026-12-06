@@ -20,15 +20,27 @@ fun signingProp(propKey: String, envKey: String): String? {
         ?: keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
 }
 
-val ksPath = signingProp("storeFile", "KEYSTORE_PATH")
-val ksPassword = signingProp("storePassword", "KEYSTORE_PASSWORD")
-val ksAlias = signingProp("keyAlias", "KEY_ALIAS")
-val ksKeyPassword = signingProp("keyPassword", "KEY_PASSWORD")
-val hasPersistentSigning = !ksPath.isNullOrBlank() &&
-    File(ksPath).exists() &&
-    !ksPassword.isNullOrBlank() &&
-    !ksAlias.isNullOrBlank() &&
-    !ksKeyPassword.isNullOrBlank()
+val bundledKeystore = file("keystore/vw-mib3-signing.jks")
+val envKsPath = signingProp("storeFile", "KEYSTORE_PATH")
+val envKsPassword = signingProp("storePassword", "KEYSTORE_PASSWORD")
+val envKsAlias = signingProp("keyAlias", "KEY_ALIAS")
+val envKsKeyPassword = signingProp("keyPassword", "KEY_PASSWORD")
+
+val useExternalSigning = !envKsPath.isNullOrBlank() &&
+    File(envKsPath).exists() &&
+    !envKsPassword.isNullOrBlank() &&
+    !envKsAlias.isNullOrBlank() &&
+    !envKsKeyPassword.isNullOrBlank()
+
+val ksFile: File? = when {
+    useExternalSigning -> File(envKsPath!!)
+    bundledKeystore.exists() -> bundledKeystore
+    else -> null
+}
+val ksPassword = if (useExternalSigning) envKsPassword else "vwmib3launcher"
+val ksAlias = if (useExternalSigning) envKsAlias else "vwmib3"
+val ksKeyPassword = if (useExternalSigning) envKsKeyPassword else "vwmib3launcher"
+val hasPersistentSigning = ksFile != null
 
 val resolvedVersionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull())
     ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
@@ -57,7 +69,7 @@ android {
     signingConfigs {
         if (hasPersistentSigning) {
             create("persistent") {
-                storeFile = File(ksPath!!)
+                storeFile = ksFile!!
                 storePassword = ksPassword
                 keyAlias = ksAlias
                 keyPassword = ksKeyPassword
