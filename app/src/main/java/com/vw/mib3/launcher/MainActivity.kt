@@ -76,11 +76,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val screenWakeReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            val act = intent?.action ?: return
+            if (act == Intent.ACTION_SCREEN_ON ||
+                act == Intent.ACTION_USER_PRESENT ||
+                act == "com.unisound.intent.action.ACC_ON" ||
+                act == "com.tw.action.ACC_ON"
+            ) {
+                viewModel.autoResumePlaybackOnWake(delayMs = 1_200L)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureImmersiveAutomotiveWindow()
         refreshPermissionStates()
         requestLocationPermissionIfNeeded()
+
+        // Register dynamic screen-on / ACC-on receiver so waking the head unit resumes playback
+        try {
+            val wakeFilter = android.content.IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction("com.unisound.intent.action.ACC_ON")
+                addAction("com.tw.action.ACC_ON")
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenWakeReceiver, wakeFilter, android.content.Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(screenWakeReceiver, wakeFilter)
+            }
+        } catch (_: Exception) {
+        }
 
         // Home Launcher back behavior: collapse Expanded Now Playing first, else return to Inicio
         onBackPressedDispatcher.addCallback(
@@ -112,12 +142,26 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+
+        // Auto-resume last played media app after cold boot / launcher start
+        viewModel.autoResumePlaybackOnWake(delayMs = 2_000L)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         viewModel.selectTab(DockTab.INICIO)
+        if (intent.getBooleanExtra(com.vw.mib3.launcher.data.system.BootAccReceiver.EXTRA_AUTO_RESUME_MEDIA, false)) {
+            viewModel.autoResumePlaybackOnWake(delayMs = 1_200L)
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(screenWakeReceiver)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {

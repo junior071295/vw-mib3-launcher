@@ -659,7 +659,7 @@ fun SourceModePill(
                 .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
             Text(
-                text = "BT / MÓVIL",
+                text = "MEDIA",
                 color = if (!isRadioSelected) VwColors.PureWhite else VwColors.TextMuted,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,

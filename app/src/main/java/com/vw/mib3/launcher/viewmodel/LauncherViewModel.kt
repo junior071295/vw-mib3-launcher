@@ -161,14 +161,20 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         canRepository.resetTripOdometer()
     }
 
-    // Unified Audio Source Switching (BT / Mobile vs Native FM/AM Radio)
+    // Unified Audio Source Switching (MEDIA [Last App / BT] vs Native FM/AM Radio)
     fun selectRadioMode(enableRadio: Boolean) {
         if (enableRadio) {
             radioRepository.activateRadioSource()
         } else {
             radioRepository.setRadioUiActive(false)
-            mediaRepository.activateBluetoothAudio()
+            mediaRepository.resumeLastMediaSource(delayMs = 250L)
         }
+    }
+
+    /** Auto-resumes the last active media app on boot, ACC ON, or screen-on if nothing is playing. */
+    fun autoResumePlaybackOnWake(delayMs: Long = 1_200L) {
+        if (radioState.value.isRadioAudioActive || nowPlaying.value.isPlaying) return
+        mediaRepository.resumeLastMediaSource(delayMs = delayMs, onlyIfNotPlaying = true)
     }
 
     // Media Controls

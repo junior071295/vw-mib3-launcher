@@ -93,6 +93,8 @@ class MediaSessionRepository(
     private var batchSyncJob: Job? = null
     private var currentTrackFetchJob: Job? = null
     private var systemSettingsPollJob: Job? = null
+    private val lastMediaPrefs =
+        context.getSharedPreferences("vw_mib3_last_media", Context.MODE_PRIVATE)
     private var lastArtworkTrackKey: String? = null
     private var lastActiveLocalPackage: String? = null
     private var lastSuppressedBtTitle: String? = null
@@ -147,6 +149,7 @@ class MediaSessionRepository(
                     // MCU explicitly switched hardware audio to Bluetooth: allow BT to take over!
                     lastActiveLocalPackage = null
                     lastSuppressedBtTitle = null
+                    persistLastMediaPackage("com.tw.bt")
                     reEvaluateActiveSource()
                 } else {
                     // MCU switched away from Bluetooth Audio: mark stale BT snapshot paused
@@ -197,6 +200,7 @@ class MediaSessionRepository(
     }
 
     init {
+        restorePersistedMediaState()
         observeProjectionBridge()
         registerInternetAutoSyncCallback()
         startProgressTicker()
@@ -214,6 +218,47 @@ class MediaSessionRepository(
             }
             triggerFastBtId3Burst()
         }
+    }
+
+    private fun restorePersistedMediaState() {
+        val savedPkg = lastMediaPrefs.getString("last_pkg", "")?.trim().orEmpty()
+        val savedLabel = lastMediaPrefs.getString("last_label", "")?.trim().orEmpty()
+        val savedTitle = lastMediaPrefs.getString("last_title", "")?.trim().orEmpty()
+        val savedArtist = lastMediaPrefs.getString("last_artist", "")?.trim().orEmpty()
+        val savedAlbum = lastMediaPrefs.getString("last_album", "")?.trim().orEmpty()
+        if (savedPkg.isNotBlank() && savedPkg != "com.tw.bt" && !isProjectionPackage(savedPkg)) {
+            lastActiveLocalPackage = savedPkg
+        }
+        if (savedPkg.isNotBlank() && savedTitle.isNotBlank()) {
+            _nowPlaying.update {
+                it.copy(
+                    title = savedTitle,
+                    artist = savedArtist.ifBlank { savedLabel },
+                    album = savedAlbum,
+                    isPlaying = false,
+                    sourceLabel = savedLabel.ifBlank { resolveSourceName(savedPkg) },
+                    packageName = savedPkg,
+                    hasActiveSession = true
+                )
+            }
+            handleNewTrackForArtworkCache(savedTitle, savedArtist, savedAlbum)
+        }
+    }
+
+    private fun persistLastMediaPackage(pkg: String) {
+        if (pkg.isBlank()) return
+        lastMediaPrefs.edit().putString("last_pkg", pkg).apply()
+    }
+
+    private fun persistLastMediaSnapshot(pkg: String, label: String, title: String, artist: String, album: String) {
+        if (pkg.isBlank() || title.isBlank()) return
+        lastMediaPrefs.edit()
+            .putString("last_pkg", pkg)
+            .putString("last_label", label)
+            .putString("last_title", title)
+            .putString("last_artist", artist)
+            .putString("last_album", album)
+            .apply()
     }
 
     private fun observeProjectionBridge() {
@@ -291,10 +336,92 @@ class MediaSessionRepository(
         detachController()
     }
 
+    /**
+     * Resumes the last active media source (Spotify, YT Music, Apple Music, Poweramp, etc.)
+     * instead of blindly forcing Bluetooth! Used when switching from Radio -> MEDIA and on
+     * boot / ACC ON / screen-on wake.
+     */
+    fun resumeLastMediaSource(delayMs: Long = 0L, onlyIfNotPlaying: Boolean = false) {
+        val action = Runnable {
+            if (onlyIfNotPlaying && _nowPlaying.value.isPlaying) return@Runnable
+
+            val preferredPkg = lastActiveLocalPackage
+                ?: lastMediaPrefs.getString("last_pkg", "")?.trim().orEmpty().takeIf { it.isNotBlank() }
+
+            // 1. If the last source was a local Android streaming app (Spotify, YT Music, Poweramp...)
+            if (!preferredPkg.isNullOrBlank() && preferredPkg != "com.tw.bt" && !isProjectionPackage(preferredPkg)) {
+                val matchingController = latestControllers.firstOrNull { it.packageName == preferredPkg }
+                    ?: activeController?.takeIf { it.packageName == preferredPkg }
+                if (matchingController != null) {
+                    if (!isControllerPlaying(matchingController)) {
+                        matchingController.transportControls.play()
+                    }
+                    attachAndSyncController(matchingController)
+                    return@Runnable
+                }
+                // App process not alive yet (e.g. right after reboot): wake its MediaButtonReceiver directly!
+                sendTargetedMediaPlayToPackage(preferredPkg)
+                mainHandler.postDelayed({ refreshActiveSessions() }, 900L)
+                return@Runnable
+            }
+
+            // 2. Otherwise, if last source was Bluetooth (or none yet), resume Bluetooth audio
+            activateBluetoothAudio()
+            if (!_nowPlaying.value.isPlaying) {
+                mainHandler.postDelayed({
+                    if (!_nowPlaying.value.isPlaying) {
+                        commandRepository.btPlayPause()
+                        triggerFastBtId3Burst()
+                    }
+                }, 400L)
+            }
+        }
+        if (delayMs > 0L) {
+            mainHandler.postDelayed(action, delayMs)
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun sendTargetedMediaPlayToPackage(packageName: String) {
+        val now = SystemClock.uptimeMillis()
+        try {
+            val downIntent = android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON).apply {
+                setPackage(packageName)
+                putExtra(
+                    android.content.Intent.EXTRA_KEY_EVENT,
+                    KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+                )
+            }
+            val upIntent = android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON).apply {
+                setPackage(packageName)
+                putExtra(
+                    android.content.Intent.EXTRA_KEY_EVENT,
+                    KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+                )
+            }
+            val receivers = context.packageManager.queryBroadcastReceivers(downIntent, 0)
+            if (!receivers.isNullOrEmpty()) {
+                val ri = receivers.first().activityInfo
+                val comp = ComponentName(ri.packageName, ri.name)
+                downIntent.component = comp
+                upIntent.component = comp
+                context.sendBroadcast(downIntent)
+                context.sendBroadcast(upIntent)
+                Log.i(TAG, "Sent targeted KEYCODE_MEDIA_PLAY to $packageName (${ri.name})")
+                return
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Targeted media play broadcast failed for $packageName", e)
+        }
+        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+    }
+
     /** Switches Topway hardware audio back to Bluetooth Music (`0x9e11, 0xc0, 0x08`) & unlocks ID3. */
     fun activateBluetoothAudio() {
         lastActiveLocalPackage = null
         lastSuppressedBtTitle = null
+        persistLastMediaPackage("com.tw.bt")
         if (passiveTwUtil.isOpened) {
             passiveTwUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x08)
         }
@@ -374,6 +501,12 @@ class MediaSessionRepository(
             val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
             if (playing) controller.transportControls.pause()
             else controller.transportControls.play()
+            return
+        }
+        val stickyPkg = lastActiveLocalPackage
+        if (!stickyPkg.isNullOrBlank()) {
+            sendTargetedMediaPlayToPackage(stickyPkg)
+            mainHandler.postDelayed({ refreshActiveSessions() }, 800L)
             return
         }
         val pi = latestNotificationMedia?.playPauseIntent
@@ -609,8 +742,13 @@ class MediaSessionRepository(
         }
 
         detachController()
-        lastArtworkTrackKey = null
-        _nowPlaying.value = NowPlayingState()
+        // If we have a persisted last-played local app right after reboot, keep it visible until a live session appears!
+        if (lastActiveLocalPackage == null) {
+            lastArtworkTrackKey = null
+            _nowPlaying.value = NowPlayingState()
+        } else {
+            _nowPlaying.update { it.copy(isPlaying = false) }
+        }
     }
 
     private fun attachAndSyncController(chosen: MediaController) {
@@ -653,6 +791,16 @@ class MediaSessionRepository(
                 staticArtwork = snapshot.artwork ?: if (titleChanged) null else it.staticArtwork,
                 animatedArtworkPath = if (titleChanged) null else it.animatedArtworkPath,
                 hasActiveSession = true
+            )
+        }
+
+        if (snapshot.isPlaying && snapshot.title.isNotBlank()) {
+            persistLastMediaSnapshot(
+                pkg = snapshot.packageName,
+                label = snapshot.sourceLabel,
+                title = snapshot.title,
+                artist = snapshot.artist,
+                album = snapshot.album
             )
         }
 
@@ -709,6 +857,16 @@ class MediaSessionRepository(
                 staticArtwork = bitmap ?: if (titleChanged) null else it.staticArtwork,
                 animatedArtworkPath = if (titleChanged) null else it.animatedArtworkPath,
                 hasActiveSession = true
+            )
+        }
+
+        if ((isPlaying || isControllerPlaying(controller)) && !rawTitle.isNullOrBlank()) {
+            persistLastMediaSnapshot(
+                pkg = pkg,
+                label = source,
+                title = title,
+                artist = artist,
+                album = album
             )
         }
 
