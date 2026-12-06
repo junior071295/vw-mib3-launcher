@@ -59,12 +59,14 @@ class MediaSessionRepository(
     companion object {
         private const val TAG = "MediaSessionRepository"
         private const val SYS_MEDIA_HANDLER_NAME = "VwMib3SysMedia"
+        private const val MSG_SOURCE = 0x0301
         private const val MSG_SYS_MEDIA_TITLE = 0x9f00
         private const val MSG_AUDIO_SOURCE_SWITCH = 0x9e11
 
-        // Passive system-wide media title bus ONLY (identical to com.tw.carinfoservice;
+        // Passive system-wide media title + audio source bus ONLY (identical to com.tw.carinfoservice;
         // does NOT touch moduleId=8 / 115200 baud so com.tw.bt keeps clean uninterrupted AVRCP!).
         private val PASSIVE_MEDIA_CHANNELS = shortArrayOf(
+            0x0301,
             0x9f00.toShort()
         )
     }
@@ -138,6 +140,17 @@ class MediaSessionRepository(
 
     private val passiveTwHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
+            if (msg.what == MSG_SOURCE) {
+                // When Topway MCU switches away from Bluetooth Audio (arg1 != 8), mark stale BT snapshot paused
+                // so local Android apps (Spotify, YT Music, etc.) take over Now Playing immediately!
+                if (msg.arg1 != 8) {
+                    val cur = ProjectionMediaBridge.notificationMedia.value
+                    if (cur != null && cur.packageName == "com.tw.bt" && cur.isPlaying) {
+                        ProjectionMediaBridge.update(cur.copy(isPlaying = false))
+                    }
+                }
+                return
+            }
             if (msg.what != MSG_SYS_MEDIA_TITLE) return
             // System-wide Topway title bus (verified in com.tw.bt & com.tw.carinfoservice):
             // arg1 == 8 (Bluetooth Music) or 3 (Local Music), arg2 == 1/0 playState, obj == String title
@@ -499,7 +512,18 @@ class MediaSessionRepository(
             return
         }
 
-        // Priority 2: Live Topway Bluetooth / ZLink SEND_ID3_INFO or 0x9f00 metadata!
+        // Priority 2: Actively playing local Android music apps (Spotify, YT Music, Apple Music, Poweramp)
+        // Must beat com.tw.bt because com.tw.bt often leaves isPlaying=true stale after switching to Spotify!
+        if (playingLocal != null) {
+            val curBt = ProjectionMediaBridge.notificationMedia.value
+            if (curBt != null && curBt.packageName == "com.tw.bt" && curBt.isPlaying) {
+                ProjectionMediaBridge.update(curBt.copy(isPlaying = false))
+            }
+            attachAndSyncController(playingLocal)
+            return
+        }
+
+        // Priority 3: Live Topway Bluetooth / ZLink SEND_ID3_INFO or 0x9f00 metadata!
         if (projectionNotif != null && projectionNotif.isPlaying) {
             detachController()
             val labelOverride = if (anyConnectedProjection != null &&
@@ -510,12 +534,6 @@ class MediaSessionRepository(
                 projectionNotif.sourceLabel
             }
             syncFromNotificationSnapshot(projectionNotif.copy(sourceLabel = labelOverride))
-            return
-        }
-
-        // Priority 3: Local Android music apps (Spotify, Apple Music, Poweramp, etc.)
-        if (playingLocal != null) {
-            attachAndSyncController(playingLocal)
             return
         }
 

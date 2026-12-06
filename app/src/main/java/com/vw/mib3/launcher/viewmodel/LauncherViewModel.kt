@@ -135,6 +135,12 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                 spatialDspManager.setEnabled(s.spatialDspEnabled)
             }
         }
+        viewModelScope.launch {
+            radioRepository.hardwareRadioActivated.collect {
+                _activeTab.value = DockTab.INICIO
+                _isNowPlayingExpanded.value = true
+            }
+        }
     }
 
     fun selectTab(tab: DockTab) {

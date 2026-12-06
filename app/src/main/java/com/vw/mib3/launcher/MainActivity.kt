@@ -114,6 +114,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        viewModel.selectTab(DockTab.INICIO)
+    }
+
     override fun onResume() {
         super.onResume()
         configureImmersiveAutomotiveWindow()

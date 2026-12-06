@@ -318,6 +318,18 @@ fun ExpandedNowPlayingView(
 
                     if (isRadio) {
                         // -------- NATIVE VW MIB3 FM/AM RADIO + RDS TUNER --------
+                        val displayedRadioFreqText = if (isDraggingRadioDial) {
+                            val raw = if (radioState.isAmBand) {
+                                val r = RadioState.AM_MIN_KHZ + (radioDragFraction.coerceIn(0f, 1f) * (RadioState.AM_MAX_KHZ - RadioState.AM_MIN_KHZ)).toInt()
+                                ((r / RadioState.AM_STEP_KHZ) * RadioState.AM_STEP_KHZ).coerceIn(RadioState.AM_MIN_KHZ, RadioState.AM_MAX_KHZ)
+                            } else {
+                                val r = RadioState.FM_MIN_10KHZ + (radioDragFraction.coerceIn(0f, 1f) * (RadioState.FM_MAX_10KHZ - RadioState.FM_MIN_10KHZ)).toInt()
+                                ((r / RadioState.FM_STEP_10KHZ) * RadioState.FM_STEP_10KHZ).coerceIn(RadioState.FM_MIN_10KHZ, RadioState.FM_MAX_10KHZ)
+                            }
+                            RadioState.formatFrequency(radioState.band, raw)
+                        } else {
+                            radioState.formattedFrequency
+                        }
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -327,8 +339,8 @@ fun ExpandedNowPlayingView(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = radioState.formattedFrequency,
-                                    color = VwColors.PureWhite,
+                                    text = displayedRadioFreqText,
+                                    color = if (isDraggingRadioDial) VwColors.GtiRed else VwColors.PureWhite,
                                     fontSize = 46.sp,
                                     fontWeight = FontWeight.Bold,
                                     letterSpacing = (-1.2).sp,
