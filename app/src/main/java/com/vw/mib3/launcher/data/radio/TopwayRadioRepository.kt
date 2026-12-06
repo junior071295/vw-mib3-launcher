@@ -70,6 +70,7 @@ class TopwayRadioRepository(
 
         private const val RADIO_TW_MODULE_ID = 1
         private const val MSG_SWC_KEY = 0x0201
+        private const val MSG_SWC_KEY_ALT = 0x0203
         private const val MSG_SOURCE = 0x0301
         private const val MSG_RADIO_STATE = 0x0401
         private const val MSG_RADIO_FREQ = 0x0402
@@ -119,8 +120,10 @@ class TopwayRadioRepository(
     private var lastSourceCode = -1
     private var hasReceivedInitialSource = false
     private var lastRaw401 = "-"
+    private var lastSwcDebug = ""
     private var receivedLiveFreq401 = false
     private var currentBandIndex = 0 // 0=FM1, 1=FM2, 2=AM
+    private var radioMediaSession: android.media.session.MediaSession? = null
 
     private val internetCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -134,18 +137,56 @@ class TopwayRadioRepository(
         }
     }
 
+    private fun setRadioMediaSessionActive(active: Boolean) {
+        try {
+            if (active) {
+                val session = radioMediaSession ?: android.media.session.MediaSession(context, "VwMib3RadioSession").apply {
+                    setCallback(object : android.media.session.MediaSession.Callback() {
+                        override fun onSkipToNext() {
+                            if (_radioState.value.isRadioAudioActive) {
+                                selectNextPreset()
+                            }
+                        }
+
+                        override fun onSkipToPrevious() {
+                            if (_radioState.value.isRadioAudioActive) {
+                                selectPreviousPreset()
+                            }
+                        }
+                    })
+                    radioMediaSession = this
+                }
+                session.setPlaybackState(
+                    android.media.session.PlaybackState.Builder()
+                        .setActions(
+                            android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT or
+                                android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                                android.media.session.PlaybackState.ACTION_PLAY_PAUSE
+                        )
+                        .setState(android.media.session.PlaybackState.STATE_PLAYING, 0L, 1f)
+                        .build()
+                )
+                session.isActive = true
+            } else {
+                radioMediaSession?.isActive = false
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private val radioHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
             when (msg.what) {
                 MSG_SOURCE -> {
-                    val prevSource = lastSourceCode
                     val wasInitial = !hasReceivedInitialSource
                     hasReceivedInitialSource = true
                     lastSourceCode = msg.arg1
                     val isRadioSrc = (msg.arg1 == 1)
                     val wasRadioUiActive = _radioState.value.isRadioAudioActive
                     _radioState.update { it.copy(isRadioAudioActive = isRadioSrc) }
-                    if (isRadioSrc && !wasInitial && (prevSource != 1 || !wasRadioUiActive)) {
+                    setRadioMediaSessionActive(isRadioSrc)
+                    // Only expand Radio view when transitioning from NON-Radio -> Radio via physical button!
+                    if (isRadioSrc && !wasInitial && !wasRadioUiActive) {
                         ensureAfDisabled()
                         _hardwareRadioActivated.tryEmit(Unit)
                     }
@@ -161,17 +202,17 @@ class TopwayRadioRepository(
                     }
                 }
 
-                MSG_SWC_KEY -> {
-                    // Exact steering-wheel radio key dispatch verified in com.tw.radio (1eedce..1eee1a):
-                    // 3 = next preset, 4 = prev preset, 9 = step down (-0.1), 10 = step up (+0.1)
+                MSG_SWC_KEY, MSG_SWC_KEY_ALT -> {
+                    lastSwcDebug = " SWC(0x%04x:%d,%d)".format(msg.what, msg.arg1, msg.arg2)
                     if (_radioState.value.isRadioAudioActive) {
-                        when (msg.arg1) {
-                            3 -> selectNextPreset()
-                            4 -> selectPreviousPreset()
-                            9 -> stepPrevious()
-                            10 -> stepNext()
+                        when {
+                            msg.arg1 == 3 || msg.arg1 == 19 || msg.arg2 == 19 -> selectNextPreset()
+                            msg.arg1 == 4 || msg.arg1 == 21 || msg.arg2 == 21 -> selectPreviousPreset()
+                            msg.arg1 == 9 || msg.arg1 == 23 || msg.arg2 == 23 -> stepPrevious()
+                            msg.arg1 == 10 || msg.arg1 == 22 || msg.arg2 == 22 -> stepNext()
                         }
                     }
+                    updateDebug()
                 }
 
                 MSG_RADIO_STATE -> {
@@ -436,6 +477,9 @@ class TopwayRadioRepository(
     }
 
     fun stop() {
+        setRadioMediaSessionActive(false)
+        runCatching { radioMediaSession?.release() }
+        radioMediaSession = null
         if (isNetworkCallbackRegistered) {
             runCatching { connectivityManager?.unregisterNetworkCallback(internetCallback) }
             isNetworkCallbackRegistered = false
@@ -451,7 +495,9 @@ class TopwayRadioRepository(
      */
     fun activateRadioSource() {
         if (!twUtil.isOpened) start()
+        lastSourceCode = 1
         _radioState.update { it.copy(isRadioAudioActive = true) }
+        setRadioMediaSessionActive(true)
         if (twUtil.isOpened) {
             twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x01)
             twUtil.write(MSG_RADIO_SERVICE, 1)
@@ -471,6 +517,7 @@ class TopwayRadioRepository(
         if (active) {
             activateRadioSource()
         } else {
+            setRadioMediaSessionActive(false)
             if (twUtil.isOpened && _radioState.value.isRadioAudioActive) {
                 twUtil.write(MSG_AUDIO_SOURCE_SWITCH, 0xc0, 0x81)
                 twUtil.write(MSG_RADIO_SERVICE, 0)
@@ -1087,7 +1134,7 @@ class TopwayRadioRepository(
         val geo = logoFetcher.getLastKnownGeoContext()
         _radioDebug.value = buildString {
             append(if (twUtil.isOpened) "Radio TWUtil(1) OK" else "Radio TWUtil OFF (${twUtil.lastError ?: "N/A"})")
-            append(" | pkts=$radioPacketCount src=$lastSourceCode 401=$lastRaw401")
+            append(" | pkts=$radioPacketCount src=$lastSourceCode 401=$lastRaw401$lastSwcDebug")
             if (geo.displayRegion.isNotBlank()) append(" GPS=${geo.displayRegion}")
             append(" | ${s.band} ${s.formattedFrequency}")
             if (s.rdsPsName.isNotBlank()) append(" PS='${s.rdsPsName}'")

@@ -496,7 +496,7 @@ class MediaSessionRepository(
     }
 
     private fun reEvaluateActiveSource() {
-        val controllers = latestControllers
+        val controllers = latestControllers.filterNot { it.packageName == context.packageName }
         val projectionNotif = latestNotificationMedia
 
         val sessionDetails = controllers.joinToString(", ") { c ->
