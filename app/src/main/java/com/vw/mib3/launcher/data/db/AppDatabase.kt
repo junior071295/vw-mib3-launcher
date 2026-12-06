@@ -8,14 +8,16 @@ import androidx.room.RoomDatabase
 @Database(
     entities = [
         TrackCacheEntity::class,
-        MaintenanceRecordEntity::class
+        MaintenanceRecordEntity::class,
+        RadioStationCacheEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun trackCacheDao(): TrackCacheDao
     abstract fun maintenanceRecordDao(): MaintenanceRecordDao
+    abstract fun radioStationCacheDao(): RadioStationCacheDao
 
     companion object {
         @Volatile

@@ -46,6 +46,12 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
             "com.tw.action.MEDIA_INFO",
             "com.tw.action.NAVI_INFO",
             "com.tw.service.action.MEDIA",
+            // Exact Topway TS10 Bluetooth ID3 & state broadcasts decoded from com.tw.bt.apk
+            "com.unisound.intent.action.SEND_ID3_INFO",
+            "com.unisound.intent.action.SEND_DEVICE_INFO",
+            "com.unisound.intent.action.SEND_PAIR_INFO",
+            "com.android.bt.connected",
+            "com.android.bt.disconnected",
             "com.tw.bt.action.MEDIA_INFO",
             "com.tw.bt.music",
             "com.tw.music.info",
@@ -81,11 +87,13 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
         }
 
         /**
-         * Sends ZLink's handshake broadcast asking it to emit current media/navigation status
-         * to external Topway launchers/widgets.
+         * Requests live media & Bluetooth ID3 state from BOTH ZLink and Topway `com.tw.bt`
+         * (`com.unisound.intent.action.GET_BT_INFO`, verified in `com.tw.bt.apk`).
          */
         fun requestZLinkHandshake(context: Context) {
             try {
+                // Ask Topway com.tw.bt to re-emit SEND_ID3_INFO + BT connection status immediately
+                context.sendBroadcast(Intent("com.unisound.intent.action.GET_BT_INFO"))
                 context.sendBroadcast(
                     Intent("com.zjinnova.zlink").apply {
                         putExtra("command", "REQ_SPEC_FUNC_CMD")
@@ -157,10 +165,22 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context?, intent: Intent?) {
         val action = intent?.action ?: return
-        val extras = intent.extras ?: return
+        val extras = intent.extras
 
         try {
             when {
+                action == "com.android.bt.disconnected" -> {
+                    val cur = ProjectionMediaBridge.notificationMedia.value
+                    if (cur != null && cur.packageName == "com.tw.bt") {
+                        ProjectionMediaBridge.update(cur.copy(isPlaying = false))
+                    }
+                    ProjectionMediaBridge.updateDebug("BT desconectado")
+                }
+                action == "com.android.bt.connected" -> {
+                    ProjectionMediaBridge.updateDebug("BT conectado (solicitando ID3)")
+                    context?.sendBroadcast(Intent("com.unisound.intent.action.GET_BT_INFO"))
+                }
+                extras == null -> return
                 action == "AUTONAVI_STANDARD_BROADCAST_SEND" -> handleAutoNaviClusterNav(extras)
                 action.contains("navi", ignoreCase = true) -> handleZLinkNav(extras)
                 action.startsWith("com.zjinnova.zlink") -> handleGenericZLinkPacket(action, extras)
@@ -193,9 +213,15 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
     }
 
     private fun handleMediaBroadcast(action: String, extras: Bundle) {
-        val title = firstString(extras, "title", "song", "songName", "track", "musicName", "mediaTitle", "musicTitle", "name")
-        val artist = firstString(extras, "artist", "singer", "artistName", "mediaArtist", "musicArtist")
-        val album = firstString(extras, "album", "albumName", "mediaAlbum").orEmpty()
+        val title = firstString(extras, "musicTitle", "title", "song", "songName", "track", "musicName", "mediaTitle", "name")
+        val artist = firstString(extras, "musicArtist", "artist", "singer", "artistName", "mediaArtist")
+        val album = firstString(extras, "musicAlbum", "album", "albumName", "mediaAlbum").orEmpty()
+
+        val rawDuration = firstLong(extras, "musicDuration", "duration", "totalTime")
+        val rawProgress = firstLong(extras, "musicProgress", "progress", "position", "currentTime")
+        // Normalize Topway BT values (some ROMs report seconds, others milliseconds)
+        val durationMs = normalizeTimeToMs(rawDuration)
+        val positionMs = normalizeTimeToMs(rawProgress, referenceDurationMs = durationMs)
 
         val playingRaw = when {
             extras.containsKey("playing") -> extras.getBoolean("playing", true)
@@ -207,18 +233,28 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
 
         if (title.isNullOrBlank()) {
             val current = ProjectionMediaBridge.notificationMedia.value
-            if (current != null && action.contains("playstate", ignoreCase = true)) {
-                ProjectionMediaBridge.update(current.copy(isPlaying = playingRaw))
+            if (current != null && (action.contains("playstate", ignoreCase = true) || durationMs > 0L || positionMs > 0L)) {
+                ProjectionMediaBridge.update(
+                    current.copy(
+                        isPlaying = if (action.contains("playstate", ignoreCase = true)) playingRaw else current.isPlaying,
+                        positionMs = if (positionMs > 0L) positionMs else current.positionMs,
+                        durationMs = if (durationMs > 0L) durationMs else current.durationMs
+                    )
+                )
             }
             return
         }
 
         val artwork = extractArtwork(extras)
+        val isUnisoundBt = action == "com.unisound.intent.action.SEND_ID3_INFO"
         val sourceLabel = when {
             action.contains("zlink", ignoreCase = true) -> "Android Auto / CarPlay"
-            action.contains("tw.bt", ignoreCase = true) -> "Bluetooth Audio"
+            isUnisoundBt || action.contains("tw.bt", ignoreCase = true) -> "Bluetooth Audio"
             else -> "Conexión móvil"
         }
+
+        val existing = ProjectionMediaBridge.notificationMedia.value
+        val sameTrack = existing != null && existing.title == title && existing.artist == artist
 
         ProjectionMediaBridge.update(
             NotificationMediaSnapshot(
@@ -227,14 +263,16 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
                 title = title,
                 artist = artist?.ifBlank { sourceLabel } ?: sourceLabel,
                 album = album,
-                artwork = artwork,
+                artwork = artwork ?: if (sameTrack) existing?.artwork else null,
                 isPlaying = playingRaw,
                 prevIntent = null,
                 playPauseIntent = null,
-                nextIntent = null
+                nextIntent = null,
+                positionMs = if (positionMs > 0L) positionMs else if (sameTrack) existing?.positionMs ?: 0L else 0L,
+                durationMs = if (durationMs > 0L) durationMs else if (sameTrack) existing?.durationMs ?: 0L else 0L
             )
         )
-        ProjectionMediaBridge.updateDebug("Broadcast Media ($action): $title - ${artist.orEmpty()}")
+        ProjectionMediaBridge.updateDebug("ID3 ($sourceLabel): $title - ${artist.orEmpty()}")
     }
 
     private fun handleZLinkNav(extras: Bundle) {
@@ -335,6 +373,30 @@ class TopwayProjectionReceiver : BroadcastReceiver() {
             }
         }
         return -1
+    }
+
+    private fun firstLong(bundle: Bundle, vararg keys: String): Long {
+        for (k in keys) {
+            if (!bundle.containsKey(k)) continue
+            val raw = @Suppress("DEPRECATION") bundle.get(k)
+            val parsed = when (raw) {
+                is Number -> raw.toLong()
+                is String -> raw.trim().toLongOrNull()
+                else -> null
+            }
+            if (parsed != null && parsed >= 0L) return parsed
+        }
+        return -1L
+    }
+
+    private fun normalizeTimeToMs(value: Long, referenceDurationMs: Long = 0L): Long {
+        if (value <= 0L) return 0L
+        // If duration is known and already in ms while value is small (seconds), multiply by 1000
+        if (referenceDurationMs > 10_000L && value <= 3_600L) {
+            return value * 1000L
+        }
+        // Standalone track duration / progress under 10,000 is typically seconds on Topway BT MCU
+        return if (value < 10_000L) value * 1000L else value
     }
 
     private fun formatMeters(meters: Int): String {

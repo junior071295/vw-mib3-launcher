@@ -452,7 +452,7 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "CARÁTULAS ANIMADAS APPLE MUSIC (SOLO WI-FI)",
+                                text = "CACHÉ OFFLINE: CARÁTULAS Y LOGOS RADIO (SOLO WI-FI)",
                                 color = VwColors.PureWhite,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -461,7 +461,7 @@ fun SettingsScreen(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Caché: ${artworkCacheSummary.cachedCount}  •  Pendientes: ${artworkCacheSummary.pendingCount}  •  No disp.: ${artworkCacheSummary.unavailableCount}",
+                            text = "Portadas: ${artworkCacheSummary.cachedCount} (pend. ${artworkCacheSummary.pendingCount})  •  Radio: ${artworkCacheSummary.radioLogosCached} (pend. ${artworkCacheSummary.radioLogosPending})",
                             color = VwColors.TextSecondary,
                             fontSize = 12.sp
                         )
@@ -474,7 +474,7 @@ fun SettingsScreen(
                     )
                 }
 
-                // Live CAN & Media/ZLink Diagnostic Box
+                // Live CAN & Media/ZLink/Radio Diagnostic Box
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -485,7 +485,7 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = "DIAGNÓSTICO EN VIVO (CAN / ZLINK / MEDIA)",
+                        text = "DIAGNÓSTICO EN VIVO (CAN VW / BT / ZLINK / RADIO)",
                         color = VwColors.GtiRed,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,

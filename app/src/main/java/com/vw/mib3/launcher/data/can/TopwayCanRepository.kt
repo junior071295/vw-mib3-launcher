@@ -5,11 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.Message
 import android.util.Log
 import com.tw.carinfoservice.CarServiceAidl
 import com.tw.carinfoservice.CarServiceCallBack
 import com.vw.mib3.launcher.data.prefs.LauncherPreferences
+import com.vw.mib3.launcher.data.topway.TwUtilBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Native Topway TS10 CAN Bus repository using explicit AIDL binding to
@@ -48,15 +53,27 @@ class TopwayCanRepository(
         private const val DISTANCE_INTEGRATION_MS = 500L
         private const val ODOMETER_PERSIST_INTERVAL_MS = 8_000L
         private const val RECONNECT_DELAY_MS = 4_000L
+
+        // Exact Topway VW Gol CAN Bus TWUtil protocol decoded from com.tw.car.VWActivity
+        private const val VW_TW_HANDLER_NAME = "VwMib3CarInfo"
+        private const val VW_CAN_WHAT = 0x0501
+        private const val VW_CAN_REQ_CMD = 0x90
+        private const val VW_CAN_INFO_ID = 0x41
+        private const val VW_TW_POLL_INTERVAL_MS = 1_200L
+        private val VW_CAN_CHANNELS = shortArrayOf(
+            0x010a, 0x0501, 0x0508, 0x010b, 0x0201, 0x020b, 0x9f1c.toShort()
+        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val vwTwUtil = TwUtilBridge("VwCanTwUtil")
 
     @Volatile
     private var carService: CarServiceAidl? = null
     private var isBound = false
     private var reconnectJob: Job? = null
     private var pollingJob: Job? = null
+    private var vwTwPollingJob: Job? = null
 
     @Volatile
     private var hasValidCanOdometer = false
@@ -64,6 +81,12 @@ class TopwayCanRepository(
     private var lastDoorCallbackMs = 0L
     @Volatile
     private var lastTurnCallbackMs = 0L
+    @Volatile
+    private var lastVwTwPacketMs = 0L
+    @Volatile
+    private var vwTwPackets = 0
+    @Volatile
+    private var vwTwLastInfo = ""
     @Volatile
     private var callbackHits = 0
     @Volatile
@@ -77,6 +100,93 @@ class TopwayCanRepository(
     private var tripOdometerKm: Double = 0.0
     private var lastSpeedIntegrationMs: Long = 0L
     private var lastOdometerPersistMs: Long = 0L
+
+    private val vwTwHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            if (msg.what != VW_CAN_WHAT) return
+            val data = msg.obj as? ByteArray ?: return
+            if (msg.arg1 != VW_CAN_INFO_ID || data.isEmpty()) return
+
+            vwTwPackets++
+            lastVwTwPacketMs = System.currentTimeMillis()
+            val subType = data[0].toInt() and 0xFF
+
+            when (subType) {
+                2 -> if (data.size >= 13) {
+                    val rpm = ((data[1].toInt() and 0xFF) shl 8) or (data[2].toInt() and 0xFF)
+                    val speedRaw100 = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                    val speedKmh = (speedRaw100 / 100f).roundToInt().coerceIn(0, 260)
+                    val volts = (((data[5].toInt() and 0xFF) shl 8) or (data[6].toInt() and 0xFF)) / 100f
+                    val tempRaw = ((data[7].toInt() shl 8) or (data[8].toInt() and 0xFF)).toShort()
+                    val ambientC = tempRaw / 10f
+                    val odoKm = ((data[9].toInt() and 0xFF) shl 16) or
+                        ((data[10].toInt() and 0xFF) shl 8) or
+                        (data[11].toInt() and 0xFF)
+                    val fuelLiters = (data[12].toInt() and 0xFF).toFloat()
+
+                    if (odoKm > 0) {
+                        hasValidCanOdometer = true
+                    }
+                    vwTwLastInfo = "rpm=$rpm spd=$speedKmh odo=$odoKm V=%.2f T=%.1fC fuel=%.0fL"
+                        .format(volts, ambientC, fuelLiters)
+
+                    updateReal { cur ->
+                        val estimatedRange = if (cur.rangeKm > 0f) {
+                            cur.rangeKm
+                        } else if (fuelLiters > 0f) {
+                            (fuelLiters * 12.5f)
+                        } else {
+                            cur.rangeKm
+                        }
+                        cur.copy(
+                            isConnected = true,
+                            rpm = rpm.coerceIn(0, 8500),
+                            speedKmh = speedKmh,
+                            batteryVoltage = if (volts in 5f..20f) volts else cur.batteryVoltage,
+                            batteryVoltageUnit = "V",
+                            ambientTempC = if (ambientC in -40f..80f) ambientC else cur.ambientTempC,
+                            ambientTempUnit = "°C",
+                            odometerKm = if (odoKm > 0) odoKm.toDouble() else cur.odometerKm,
+                            odometerUnit = "km",
+                            isUsingOdometerFallback = !hasValidCanOdometer,
+                            fuelLiters = fuelLiters.coerceIn(0f, 80f),
+                            fuelUnit = "L",
+                            rangeKm = estimatedRange
+                        )
+                    }
+                }
+
+                1 -> if (data.size >= 2) {
+                    val flags = data[1].toInt() and 0xFF
+                    val seatbeltWarn = (flags and 0x80) == 0x80
+                    val washerWarn = (flags and 0x40) == 0x40
+                    // Verified from com.tw.car.VWActivity: bit 0x20 == 1 means brake RELEASED, 0 means PULLED UP
+                    val handbrakeUp = (flags and 0x20) != 0x20
+                    updateReal {
+                        it.copy(
+                            isConnected = true,
+                            driverSeatbeltWarning = seatbeltWarn,
+                            washingFluidWarning = washerWarn,
+                            handbrakeEngaged = handbrakeUp
+                        )
+                    }
+                }
+
+                3 -> if (data.size >= 2) {
+                    val flags = data[1].toInt() and 0xFF
+                    val lowFuelWarn = (flags and 0x80) == 0x80
+                    val lowBattWarn = (flags and 0x40) == 0x40
+                    updateReal {
+                        it.copy(
+                            isConnected = true,
+                            oilWarning = lowFuelWarn || it.oilWarning,
+                            voltageWarning = lowBattWarn
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     private val realState = MutableStateFlow(CarTelemetryState())
     private val simulatorState = MutableStateFlow(
@@ -549,8 +659,10 @@ class TopwayCanRepository(
     }
 
     fun refreshCanStream() {
-        val aidl = carService ?: return
+        startVwTwUtil()
         scope.launch {
+            requestVwCanFrames()
+            val aidl = carService ?: return@launch
             safeCall { aidl.getData() }
             safeCall { aidl.requestData() }
             pollCarServiceOnce(aidl)
@@ -568,6 +680,7 @@ class TopwayCanRepository(
     }
 
     fun bind() {
+        startVwTwUtil()
         if (isBound) {
             refreshCanStream()
             return
@@ -579,19 +692,21 @@ class TopwayCanRepository(
             val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
             isBound = bound
             if (!bound) {
-                _canDebugSummary.value = "CAN: Servicio com.tw.carinfoservice no encontrado"
+                _canDebugSummary.value = buildVwCanStatusPrefix("CarInfoService no encontrado")
                 scheduleReconnect()
             }
         } catch (e: SecurityException) {
-            _canDebugSummary.value = "CAN: Sin permiso USE_AIDL (${e.message})"
+            _canDebugSummary.value = buildVwCanStatusPrefix("Sin permiso USE_AIDL (${e.message})")
         } catch (e: Exception) {
-            _canDebugSummary.value = "CAN: Error al enlazar (${e.message})"
+            _canDebugSummary.value = buildVwCanStatusPrefix("Error AIDL (${e.message})")
         }
     }
 
     fun unbind() {
         reconnectJob?.cancel()
         pollingJob?.cancel()
+        vwTwPollingJob?.cancel()
+        vwTwUtil.close(VW_TW_HANDLER_NAME)
         val aidl = carService
         if (aidl != null) {
             safeCall { aidl.unRegisterCarServiceCallBack(serviceCallback) }
@@ -601,6 +716,45 @@ class TopwayCanRepository(
         }
         carService = null
         isBound = false
+    }
+
+    private fun startVwTwUtil() {
+        if (!vwTwUtil.isOpened) {
+            val opened = vwTwUtil.open(VW_CAN_CHANNELS)
+            if (opened) {
+                vwTwUtil.addHandler(VW_TW_HANDLER_NAME, vwTwHandler)
+                Log.i(TAG, "Direct VW CAN TWUtil (0x0501) opened successfully")
+            }
+        }
+        if (vwTwUtil.isOpened && vwTwPollingJob?.isActive != true) {
+            vwTwPollingJob = scope.launch {
+                while (isActive) {
+                    if (!simulatorEnabled) {
+                        requestVwCanFrames()
+                    }
+                    delay(VW_TW_POLL_INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    private suspend fun requestVwCanFrames() {
+        if (!vwTwUtil.isOpened) return
+        // Exact 3-frame VW Gol poll sequence extracted from com.tw.car.VWActivity.onResume()
+        vwTwUtil.write(VW_CAN_WHAT, VW_CAN_REQ_CMD, 2, byteArrayOf(VW_CAN_INFO_ID.toByte(), 0x02))
+        delay(80L)
+        vwTwUtil.write(VW_CAN_WHAT, VW_CAN_REQ_CMD, 2, byteArrayOf(VW_CAN_INFO_ID.toByte(), 0x01))
+        delay(80L)
+        vwTwUtil.write(VW_CAN_WHAT, VW_CAN_REQ_CMD, 2, byteArrayOf(VW_CAN_INFO_ID.toByte(), 0x03))
+    }
+
+    private fun buildVwCanStatusPrefix(aidlNote: String): String {
+        val twNote = if (vwTwUtil.isOpened) {
+            "VW-TWUtil OK(pkts=$vwTwPackets ${vwTwLastInfo.ifBlank { "esperando 0x41" }})"
+        } else {
+            "VW-TWUtil OFF(${vwTwUtil.lastError ?: "N/A"})"
+        }
+        return "$twNote | $aidlNote"
     }
 
     fun updateSimulatorState(transform: (CarTelemetryState) -> CarTelemetryState) {
@@ -695,6 +849,7 @@ class TopwayCanRepository(
         val now = System.currentTimeMillis()
         val canUseDoorMask = doorMask >= 0 && (now - lastDoorCallbackMs > 2_000L)
         val canUsePolledTurns = (now - lastTurnCallbackMs > 1_200L)
+        val vwTwFresh = (now - lastVwTwPacketMs) < 5_000L
 
         val effectiveVoltage = when {
             isValidFloat(voltageRaw) && voltageRaw > 0f -> voltageRaw
@@ -719,14 +874,14 @@ class TopwayCanRepository(
             }
 
             current.copy(
-                speedKmh = if (speedRaw >= 0) speedRaw.coerceIn(0, 260) else current.speedKmh,
-                rpm = if (rpmRaw >= 0) rpmRaw.coerceIn(0, 8500) else current.rpm,
+                speedKmh = if (!vwTwFresh && speedRaw >= 0) speedRaw.coerceIn(0, 260) else current.speedKmh,
+                rpm = if (!vwTwFresh && rpmRaw >= 0) rpmRaw.coerceIn(0, 8500) else current.rpm,
                 coolantTempC = if (isValidFloat(waterRaw) && waterRaw > -40f && waterRaw < 200f) {
                     waterRaw.toInt()
                 } else {
                     current.coolantTempC
                 },
-                odometerKm = if (mileageRaw > 0) {
+                odometerKm = if (!vwTwFresh && mileageRaw > 0) {
                     mileageRaw.toDouble()
                 } else if (!hasValidCanOdometer) {
                     fallbackOdometerKm
@@ -734,7 +889,7 @@ class TopwayCanRepository(
                     current.odometerKm
                 },
                 isUsingOdometerFallback = !hasValidCanOdometer,
-                ambientTempC = if (isValidFloat(ambientRaw) && ambientRaw > -50f && ambientRaw < 85f) {
+                ambientTempC = if (!vwTwFresh && isValidFloat(ambientRaw) && ambientRaw > -50f && ambientRaw < 85f) {
                     ambientRaw
                 } else {
                     current.ambientTempC
@@ -744,23 +899,27 @@ class TopwayCanRepository(
                 } else {
                     current.oilTempC
                 },
-                batteryVoltage = if (effectiveVoltage > 0f) effectiveVoltage else current.batteryVoltage,
-                fuelLiters = if (isValidFloat(fuelVolRaw) && fuelVolRaw >= 0f) fuelVolRaw else current.fuelLiters,
+                batteryVoltage = if (!vwTwFresh && effectiveVoltage > 0f) effectiveVoltage else current.batteryVoltage,
+                fuelLiters = if (!vwTwFresh && isValidFloat(fuelVolRaw) && fuelVolRaw >= 0f) fuelVolRaw else current.fuelLiters,
                 rangeKm = if (rangeRaw >= 0) rangeRaw.toFloat() else current.rangeKm,
                 avgFuelKmL = newAvgKmL,
                 instantFuelKmL = newInstKmL,
-                handbrakeEngaged = when (handbrakeRaw) {
-                    0 -> true
-                    1 -> false
-                    else -> current.handbrakeEngaged
+                handbrakeEngaged = if (!vwTwFresh) {
+                    when (handbrakeRaw) {
+                        0 -> true
+                        1 -> false
+                        else -> current.handbrakeEngaged
+                    }
+                } else {
+                    current.handbrakeEngaged
                 },
                 headlightsOn = if (headlightRaw == 0 || headlightRaw == 1) headlightRaw == 1 else current.headlightsOn,
-                driverSeatbeltWarning = if (driverBeltRaw == 0 || driverBeltRaw == 1) driverBeltRaw == 1 else current.driverSeatbeltWarning,
+                driverSeatbeltWarning = if (!vwTwFresh && (driverBeltRaw == 0 || driverBeltRaw == 1)) driverBeltRaw == 1 else current.driverSeatbeltWarning,
                 passengerSeatbeltWarning = if (passBeltRaw == 0 || passBeltRaw == 1) passBeltRaw == 1 else current.passengerSeatbeltWarning,
-                washingFluidWarning = if (washerRaw == 0 || washerRaw == 1) washerRaw == 1 else current.washingFluidWarning,
+                washingFluidWarning = if (!vwTwFresh && (washerRaw == 0 || washerRaw == 1)) washerRaw == 1 else current.washingFluidWarning,
                 reverseGear = if (reverseRaw == 0 || reverseRaw == 1) reverseRaw == 1 else current.reverseGear,
-                voltageWarning = if (voltageWarnRaw == 0 || voltageWarnRaw == 1) voltageWarnRaw == 1 else current.voltageWarning,
-                oilWarning = if (oilWarnRaw == 0 || oilWarnRaw == 1) oilWarnRaw == 1 else current.oilWarning,
+                voltageWarning = if (!vwTwFresh && (voltageWarnRaw == 0 || voltageWarnRaw == 1)) voltageWarnRaw == 1 else current.voltageWarning,
+                oilWarning = if (!vwTwFresh && (oilWarnRaw == 0 || oilWarnRaw == 1)) oilWarnRaw == 1 else current.oilWarning,
                 leftTurnSignal = leftT,
                 rightTurnSignal = rightT,
                 hazardLights = hazardT,
@@ -773,10 +932,10 @@ class TopwayCanRepository(
         }
 
         _canDebugSummary.value = buildString {
-            append("CAN OK (cb=$callbackHits) | spd=${speedArr?.contentToString()} rpm=$rpmRaw ")
-            append("water=${waterArr?.contentToString()} oil=${oilTempArr?.contentToString()} ")
-            append("odo=${mileageArr?.contentToString()} V=$effectiveVoltage fuel=$fuelVolRaw ")
-            append("turn=$turnSignalRaw(L=$leftTurnRaw,R=$rightTurnRaw) hb=$handbrakeRaw")
+            append(buildVwCanStatusPrefix("AIDL OK(cb=$callbackHits)"))
+            append(" | spd=${speedArr?.contentToString()} rpm=$rpmRaw ")
+            append("water=${waterArr?.contentToString()} odo=${mileageArr?.contentToString()} ")
+            append("turn=$turnSignalRaw(L=$leftTurnRaw,R=$rightTurnRaw)")
             if (lastExpandKeys.isNotBlank()) append(" $lastExpandKeys")
         }
     }

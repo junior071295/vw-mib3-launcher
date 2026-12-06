@@ -14,6 +14,7 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -22,6 +23,8 @@ import com.vw.mib3.launcher.data.db.TrackCacheEntity
 import com.vw.mib3.launcher.data.db.TrackCacheStatus
 import com.vw.mib3.launcher.data.network.MotionArtworkFetcher
 import com.vw.mib3.launcher.data.network.MotionArtworkResult
+import com.vw.mib3.launcher.data.topway.TopwayCommandRepository
+import com.vw.mib3.launcher.data.topway.TwUtilBridge
 import com.vw.mib3.launcher.data.worker.MotionArtworkWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +40,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * Priority-aware MediaSession & Topway ZLink repository with offline-first Apple Music motion cache:
+ * Priority-aware MediaSession, Topway Bluetooth ID3 (`SEND_ID3_INFO` + `TWUtil`), and ZLink repository
+ * with offline-first Apple Music animated artwork caching:
  * - Saves every downloaded animated `.mp4` permanently to internal storage (`filesDir/motion_artwork`)
  *   and Room (`TrackCacheEntity = CACHED`) so offline playback works instantaneously without internet.
  * - Any track played while offline is stored in Room as `PENDING`.
@@ -46,14 +50,22 @@ import java.io.File
  */
 class MediaSessionRepository(
     private val context: Context,
-    private val trackCacheDao: TrackCacheDao
+    private val trackCacheDao: TrackCacheDao,
+    private val commandRepository: TopwayCommandRepository
 ) {
     companion object {
         private const val TAG = "MediaSessionRepository"
+        private const val BT_TW_HANDLER_NAME = "VwMib3BtId3"
+        private const val BT_MSG_RETURN_MS = 0x0047
+        private const val BT_MSG_RETURN_ID3 = 0xff03
+        private val BT_TW_CHANNELS = shortArrayOf(
+            0x010b, 0x0301, 0x0510, 0x9e08.toShort()
+        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val btTwUtil = TwUtilBridge("VwBtTwUtil")
     private val mediaSessionManager =
         context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
     private val audioManager =
@@ -118,10 +130,70 @@ class MediaSessionRepository(
             reEvaluateActiveSource()
         }
 
+    private val btTwHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            when (msg.what) {
+                BT_MSG_RETURN_ID3 -> {
+                    val pair = TwUtilBridge.extractTwObjectFields(msg.obj) ?: return
+                    val title = pair.first?.toString()?.trim().orEmpty()
+                    val artistAlbumRaw = pair.second?.toString()?.trim().orEmpty()
+                    if (title.isBlank()) return
+                    val sepIdx = artistAlbumRaw.lastIndexOf("-#")
+                    val artist = if (sepIdx >= 0) artistAlbumRaw.substring(0, sepIdx).trim() else artistAlbumRaw
+                    val album = if (sepIdx >= 0) artistAlbumRaw.substring(sepIdx + 2).trim() else ""
+                    val cur = ProjectionMediaBridge.notificationMedia.value
+                    val sameTrack = cur != null && cur.title == title && cur.artist == artist
+                    ProjectionMediaBridge.update(
+                        NotificationMediaSnapshot(
+                            packageName = "com.tw.bt",
+                            sourceLabel = "Bluetooth Audio",
+                            title = title,
+                            artist = artist.ifBlank { "Bluetooth Audio" },
+                            album = album,
+                            artwork = if (sameTrack) cur?.artwork else null,
+                            isPlaying = commandRepository.state.value.btMusicPlaying ?: true,
+                            prevIntent = null,
+                            playPauseIntent = null,
+                            nextIntent = null,
+                            positionMs = if (sameTrack) cur?.positionMs ?: 0L else 0L,
+                            durationMs = if (sameTrack) cur?.durationMs ?: 0L else 0L
+                        )
+                    )
+                    ProjectionMediaBridge.updateDebug("TWUtil BT ID3: $title - $artist")
+                }
+
+                BT_MSG_RETURN_MS -> {
+                    val totalRaw = msg.arg2.toLong()
+                    val curRaw = (msg.arg1 and 0x7FFFFFFF).toLong()
+                    if (totalRaw <= 0L) return
+                    val totalMs = if (totalRaw < 10_000L) totalRaw * 1000L else totalRaw
+                    val curMs = if (curRaw < 10_000L && totalMs > 10_000L) curRaw * 1000L else curRaw
+                    val cur = ProjectionMediaBridge.notificationMedia.value
+                    if (cur != null) {
+                        ProjectionMediaBridge.update(cur.copy(positionMs = curMs, durationMs = totalMs))
+                    }
+                }
+            }
+        }
+    }
+
     init {
         observeProjectionBridge()
         registerWifiAutoSyncCallback()
         startProgressTicker()
+        commandRepository.onBtPlayStateChanged = { isPlaying ->
+            val cur = ProjectionMediaBridge.notificationMedia.value
+            if (cur != null && cur.packageName == "com.tw.bt") {
+                ProjectionMediaBridge.update(cur.copy(isPlaying = isPlaying))
+            }
+            _nowPlaying.update { state ->
+                if (state.packageName == "com.tw.bt" || state.packageName.contains("zlink", true)) {
+                    state.copy(isPlaying = isPlaying)
+                } else {
+                    state
+                }
+            }
+        }
     }
 
     private fun observeProjectionBridge() {
@@ -149,6 +221,9 @@ class MediaSessionRepository(
 
     fun start() {
         registerProjectionReceiver()
+        if (!btTwUtil.isOpened && btTwUtil.open(BT_TW_CHANNELS)) {
+            btTwUtil.addHandler(BT_TW_HANDLER_NAME, btTwHandler)
+        }
         TopwayProjectionReceiver.requestZLinkHandshake(context)
         startTopwaySystemSettingsPoller()
         MediaNotificationListener.requestRebindIfPermitted(context)
@@ -177,6 +252,7 @@ class MediaSessionRepository(
 
     fun stop() {
         systemSettingsPollJob?.cancel()
+        btTwUtil.close(BT_TW_HANDLER_NAME)
         if (isListening) {
             try {
                 mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
@@ -193,6 +269,13 @@ class MediaSessionRepository(
             isWifiCallbackRegistered = false
         }
         detachController()
+    }
+
+    /** Switches Topway hardware audio back to Bluetooth Music & requests latest ID3 track info. */
+    fun activateBluetoothAudio() {
+        commandRepository.btOpenMusic()
+        commandRepository.btPlayPause()
+        TopwayProjectionReceiver.requestZLinkHandshake(context)
     }
 
     private fun startTopwaySystemSettingsPoller() {
@@ -243,8 +326,9 @@ class MediaSessionRepository(
     }
 
     fun togglePlayPause() {
+        val state = _nowPlaying.value
         val controller = activeController
-        if (controller != null) {
+        if (controller != null && hasActiveMetadata(controller)) {
             val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
             if (playing) controller.transportControls.pause()
             else controller.transportControls.play()
@@ -258,12 +342,22 @@ class MediaSessionRepository(
             } catch (_: Exception) {
             }
         }
-        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+        if (state.packageName == "com.tw.bt" || commandRepository.state.value.btConnected) {
+            if (commandRepository.btPlayPause()) {
+                _nowPlaying.update { it.copy(isPlaying = !it.isPlaying) }
+                return
+            }
+        }
+        val sentCmd = if (state.isPlaying) commandRepository.mediaPause() else commandRepository.mediaPlay()
+        if (!sentCmd) {
+            dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+        }
     }
 
     fun skipToNext() {
+        val state = _nowPlaying.value
         val controller = activeController
-        if (controller != null) {
+        if (controller != null && hasActiveMetadata(controller)) {
             controller.transportControls.skipToNext()
             return
         }
@@ -275,12 +369,18 @@ class MediaSessionRepository(
             } catch (_: Exception) {
             }
         }
-        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+        if (state.packageName == "com.tw.bt" || commandRepository.state.value.btConnected) {
+            if (commandRepository.btNext()) return
+        }
+        if (!commandRepository.mediaNext()) {
+            dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+        }
     }
 
     fun skipToPrevious() {
+        val state = _nowPlaying.value
         val controller = activeController
-        if (controller != null) {
+        if (controller != null && hasActiveMetadata(controller)) {
             controller.transportControls.skipToPrevious()
             return
         }
@@ -292,7 +392,12 @@ class MediaSessionRepository(
             } catch (_: Exception) {
             }
         }
-        dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        if (state.packageName == "com.tw.bt" || commandRepository.state.value.btConnected) {
+            if (commandRepository.btPrevious()) return
+        }
+        if (!commandRepository.mediaPrevious()) {
+            dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        }
     }
 
     fun seekTo(positionMs: Long) {
@@ -339,56 +444,69 @@ class MediaSessionRepository(
             "${c.packageName}(st=$st,md=$keys)"
         }
         _mediaDebugSummary.value =
-            "Sesiones(${controllers.size}): [$sessionDetails] | Bridge: ${projectionNotif?.title ?: "ninguno"}"
+            "Sesiones(${controllers.size}): [$sessionDetails] | ID3/Bridge: ${projectionNotif?.title ?: "ninguno"}"
 
-        val playingProjection = controllers.firstOrNull {
+        val playingProjectionWithMeta = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && isControllerPlaying(it) && hasActiveMetadata(it)
-        } ?: controllers.firstOrNull {
-            isProjectionPackage(it.packageName) && isControllerPlaying(it)
         }
-
+        val anyConnectedProjection = controllers.firstOrNull {
+            isProjectionPackage(it.packageName)
+        }
         val playingLocal = controllers.firstOrNull {
             !isProjectionPackage(it.packageName) && isControllerPlaying(it) && hasActiveMetadata(it)
         } ?: controllers.firstOrNull {
             !isProjectionPackage(it.packageName) && isControllerPlaying(it)
         }
-
-        val pausedProjection = controllers.firstOrNull {
+        val pausedProjectionWithMeta = controllers.firstOrNull {
             isProjectionPackage(it.packageName) && hasActiveMetadata(it)
         }
-
-        val anyConnectedProjection = controllers.firstOrNull {
-            isProjectionPackage(it.packageName)
-        }
-
         val pausedLocal = controllers.firstOrNull {
             !isProjectionPackage(it.packageName) && hasActiveMetadata(it)
         }
 
-        if (playingProjection != null) {
-            attachAndSyncController(playingProjection)
+        // Priority 1: ZLink / Projection session that HAS real MediaMetadata
+        if (playingProjectionWithMeta != null) {
+            attachAndSyncController(playingProjectionWithMeta)
             return
         }
 
+        // Priority 2: Live Topway Bluetooth / ZLink SEND_ID3_INFO or TWUtil ID3 metadata!
+        // Note: On Topway TS10, ZLink often holds an empty MediaSession while `com.tw.bt` broadcasts
+        // the real song title/artist via `com.unisound.intent.action.SEND_ID3_INFO`.
         if (projectionNotif != null && projectionNotif.isPlaying) {
             detachController()
-            syncFromNotificationSnapshot(projectionNotif)
+            val labelOverride = if (anyConnectedProjection != null &&
+                anyConnectedProjection.packageName.contains("zlink", true)
+            ) {
+                "Android Auto / CarPlay · BT"
+            } else {
+                projectionNotif.sourceLabel
+            }
+            syncFromNotificationSnapshot(projectionNotif.copy(sourceLabel = labelOverride))
             return
         }
 
+        // Priority 3: Local Android music apps (Spotify, Apple Music, Poweramp, etc.)
         if (playingLocal != null) {
             attachAndSyncController(playingLocal)
             return
         }
 
-        if (pausedProjection != null) {
-            attachAndSyncController(pausedProjection)
+        if (pausedProjectionWithMeta != null) {
+            attachAndSyncController(pausedProjectionWithMeta)
             return
         }
 
         if (projectionNotif != null) {
             detachController()
-            syncFromNotificationSnapshot(projectionNotif)
+            val labelOverride = if (anyConnectedProjection != null &&
+                anyConnectedProjection.packageName.contains("zlink", true)
+            ) {
+                "Android Auto / CarPlay · BT"
+            } else {
+                projectionNotif.sourceLabel
+            }
+            syncFromNotificationSnapshot(projectionNotif.copy(sourceLabel = labelOverride))
             return
         }
 
@@ -397,8 +515,6 @@ class MediaSessionRepository(
             return
         }
 
-        // Even when ZLink holds a MediaSession without forwarding phone metadata,
-        // stay attached so transport controls and connection status work live!
         if (anyConnectedProjection != null) {
             attachAndSyncController(anyConnectedProjection)
             return
@@ -437,8 +553,8 @@ class MediaSessionRepository(
                 artist = snapshot.artist,
                 album = snapshot.album,
                 isPlaying = snapshot.isPlaying,
-                positionMs = if (trackChanged) 0L else it.positionMs,
-                durationMs = if (trackChanged) 0L else it.durationMs,
+                positionMs = if (snapshot.positionMs > 0L) snapshot.positionMs else if (trackChanged) 0L else it.positionMs,
+                durationMs = if (snapshot.durationMs > 0L) snapshot.durationMs else if (trackChanged) 0L else it.durationMs,
                 sourceLabel = snapshot.sourceLabel,
                 packageName = snapshot.packageName,
                 staticArtwork = snapshot.artwork ?: if (trackChanged) null else it.staticArtwork,

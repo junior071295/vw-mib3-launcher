@@ -7,7 +7,9 @@ import com.vw.mib3.launcher.data.media.AudioVisualizerManager
 import com.vw.mib3.launcher.data.media.MediaSessionRepository
 import com.vw.mib3.launcher.data.media.SpatialDspManager
 import com.vw.mib3.launcher.data.prefs.LauncherPreferences
+import com.vw.mib3.launcher.data.radio.TopwayRadioRepository
 import com.vw.mib3.launcher.data.system.SystemStatusRepository
+import com.vw.mib3.launcher.data.topway.TopwayCommandRepository
 import com.vw.mib3.launcher.data.update.GitHubReleaseUpdater
 
 class VwLauncherApp : Application() {
@@ -16,9 +18,13 @@ class VwLauncherApp : Application() {
         private set
     lateinit var preferences: LauncherPreferences
         private set
+    lateinit var topwayCommandRepository: TopwayCommandRepository
+        private set
     lateinit var canRepository: TopwayCanRepository
         private set
     lateinit var mediaRepository: MediaSessionRepository
+        private set
+    lateinit var radioRepository: TopwayRadioRepository
         private set
     lateinit var visualizerManager: AudioVisualizerManager
         private set
@@ -33,8 +39,19 @@ class VwLauncherApp : Application() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
         preferences = LauncherPreferences(this)
+        topwayCommandRepository = TopwayCommandRepository(this)
         canRepository = TopwayCanRepository(this, preferences)
-        mediaRepository = MediaSessionRepository(this, database.trackCacheDao())
+        mediaRepository = MediaSessionRepository(
+            context = this,
+            trackCacheDao = database.trackCacheDao(),
+            commandRepository = topwayCommandRepository
+        )
+        radioRepository = TopwayRadioRepository(
+            context = this,
+            commandRepository = topwayCommandRepository,
+            radioCacheDao = database.radioStationCacheDao(),
+            trackCacheDao = database.trackCacheDao()
+        )
         visualizerManager = AudioVisualizerManager(this)
         spatialDspManager = SpatialDspManager()
         systemStatusRepository = SystemStatusRepository(this)

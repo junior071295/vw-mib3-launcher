@@ -257,6 +257,7 @@ private fun VwMib3LauncherRoot(
     val mediaDebugSummary by viewModel.mediaDebugSummary.collectAsStateWithLifecycle()
     val bridgeDebugSummary by viewModel.bridgeDebugSummary.collectAsStateWithLifecycle()
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
+    val radioState by viewModel.radioState.collectAsStateWithLifecycle()
     val audioState by viewModel.audioState.collectAsStateWithLifecycle()
     val navigation by viewModel.navigationState.collectAsStateWithLifecycle()
     val systemStatus by viewModel.systemStatus.collectAsStateWithLifecycle()
@@ -271,7 +272,7 @@ private fun VwMib3LauncherRoot(
         // Layer 2: Bottom & perimeter crimson (#D50000) audio-reactive / breathing glow
         AudioReactiveGlow(
             audioState = audioState,
-            isMusicPlaying = nowPlaying.isPlaying,
+            isMusicPlaying = nowPlaying.isPlaying || radioState.isRadioAudioActive,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -305,15 +306,25 @@ private fun VwMib3LauncherRoot(
                             telemetry = telemetry,
                             navigation = navigation,
                             nowPlaying = nowPlaying,
+                            radioState = radioState,
                             isNowPlayingExpanded = isNowPlayingExpanded,
                             spatialDspEnabled = settings.spatialDspEnabled,
                             notificationAccessGranted = notificationAccessGranted,
                             onToggleNowPlayingExpanded = viewModel::toggleNowPlayingExpanded,
+                            onSelectRadioMode = viewModel::selectRadioMode,
                             onToggleSpatialDsp = viewModel::toggleSpatialDsp,
                             onPreviousTrack = viewModel::onPreviousTrack,
                             onPlayPause = viewModel::onPlayPause,
                             onNextTrack = viewModel::onNextTrack,
                             onSeekTo = viewModel::onSeekTo,
+                            onRadioSeekPrev = viewModel::onRadioSeekPrevious,
+                            onRadioStepPrev = viewModel::onRadioStepPrevious,
+                            onRadioToggleBand = viewModel::onRadioToggleBand,
+                            onRadioStepNext = viewModel::onRadioStepNext,
+                            onRadioSeekNext = viewModel::onRadioSeekNext,
+                            onRadioTuneFraction = viewModel::onRadioTuneFraction,
+                            onRadioSelectPreset = viewModel::onRadioSelectPreset,
+                            onRadioSavePreset = viewModel::onRadioSavePreset,
                             onOpenZLink = onLaunchZLink,
                             onOpenGoogleMaps = onLaunchGoogleMaps,
                             onOpenWaze = onLaunchWaze,

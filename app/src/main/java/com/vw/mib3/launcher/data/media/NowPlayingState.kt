@@ -43,5 +43,7 @@ data class NotificationMediaSnapshot(
     val isPlaying: Boolean,
     val prevIntent: PendingIntent?,
     val playPauseIntent: PendingIntent?,
-    val nextIntent: PendingIntent?
+    val nextIntent: PendingIntent?,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L
 )

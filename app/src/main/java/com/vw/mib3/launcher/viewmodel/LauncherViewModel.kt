@@ -7,6 +7,7 @@ import com.vw.mib3.launcher.VwLauncherApp
 import com.vw.mib3.launcher.data.can.CarTelemetryState
 import com.vw.mib3.launcher.data.db.MaintenanceRecordEntity
 import com.vw.mib3.launcher.data.db.MaintenanceSyncStatus
+import com.vw.mib3.launcher.data.db.RadioCacheStatus
 import com.vw.mib3.launcher.data.db.TrackCacheStatus
 import com.vw.mib3.launcher.data.media.AudioReactiveState
 import com.vw.mib3.launcher.data.media.NowPlayingState
@@ -16,6 +17,7 @@ import com.vw.mib3.launcher.data.navigation.NavigationState
 import com.vw.mib3.launcher.data.network.MaintenanceApiFactory
 import com.vw.mib3.launcher.data.network.MaintenancePayload
 import com.vw.mib3.launcher.data.prefs.LauncherSettings
+import com.vw.mib3.launcher.data.radio.RadioState
 import com.vw.mib3.launcher.data.system.SystemStatusState
 import com.vw.mib3.launcher.data.update.ReleaseInfo
 import com.vw.mib3.launcher.data.update.UpdateStatus
@@ -25,7 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -39,21 +41,26 @@ enum class DockTab {
 data class ArtworkCacheSummary(
     val cachedCount: Int = 0,
     val pendingCount: Int = 0,
-    val unavailableCount: Int = 0
+    val unavailableCount: Int = 0,
+    val radioLogosCached: Int = 0,
+    val radioLogosPending: Int = 0
 )
 
 class LauncherViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as VwLauncherApp
     private val preferences = app.preferences
+    private val topwayCommandRepository = app.topwayCommandRepository
     private val canRepository = app.canRepository
     private val mediaRepository = app.mediaRepository
+    private val radioRepository = app.radioRepository
     private val visualizerManager = app.visualizerManager
     private val spatialDspManager = app.spatialDspManager
     private val systemStatusRepository = app.systemStatusRepository
     private val releaseUpdater = app.releaseUpdater
     private val maintenanceDao = app.database.maintenanceRecordDao()
     private val trackCacheDao = app.database.trackCacheDao()
+    private val radioCacheDao = app.database.radioStationCacheDao()
 
     private val _activeTab = MutableStateFlow(DockTab.INICIO)
     val activeTab: StateFlow<DockTab> = _activeTab.asStateFlow()
@@ -64,8 +71,23 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     val telemetry: StateFlow<CarTelemetryState> = canRepository.telemetry
     val canDebugSummary: StateFlow<String> = canRepository.canDebugSummary
     val nowPlaying: StateFlow<NowPlayingState> = mediaRepository.nowPlaying
-    val mediaDebugSummary: StateFlow<String> = mediaRepository.mediaDebugSummary
-    val bridgeDebugSummary: StateFlow<String> = ProjectionMediaBridge.bridgeDebug
+    val radioState: StateFlow<RadioState> = radioRepository.radioState
+    val mediaDebugSummary: StateFlow<String> = combine(
+        mediaRepository.mediaDebugSummary,
+        topwayCommandRepository.debugSummary
+    ) { m, cmd -> "$m | $cmd" }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = "Media: inicializando..."
+    )
+    val bridgeDebugSummary: StateFlow<String> = combine(
+        ProjectionMediaBridge.bridgeDebug,
+        radioRepository.radioDebug
+    ) { b, r -> "$b | $r" }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = "Bridge: inicializando..."
+    )
     val audioState: StateFlow<AudioReactiveState> = visualizerManager.audioState
     val navigationState: StateFlow<NavigationState> = NavigationRepository.navigationState
     val systemStatus: StateFlow<SystemStatusState> = systemStatusRepository.status
@@ -85,19 +107,22 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             initialValue = emptyList()
         )
 
-    val artworkCacheSummary: StateFlow<ArtworkCacheSummary> = trackCacheDao.observeAll()
-        .map { list ->
-            ArtworkCacheSummary(
-                cachedCount = list.count { it.status == TrackCacheStatus.CACHED },
-                pendingCount = list.count { it.status == TrackCacheStatus.PENDING },
-                unavailableCount = list.count { it.status == TrackCacheStatus.UNAVAILABLE }
-            )
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000L),
-            initialValue = ArtworkCacheSummary()
+    val artworkCacheSummary: StateFlow<ArtworkCacheSummary> = combine(
+        trackCacheDao.observeAll(),
+        radioCacheDao.observeAll()
+    ) { tracks, stations ->
+        ArtworkCacheSummary(
+            cachedCount = tracks.count { it.status == TrackCacheStatus.CACHED },
+            pendingCount = tracks.count { it.status == TrackCacheStatus.PENDING },
+            unavailableCount = tracks.count { it.status == TrackCacheStatus.UNAVAILABLE },
+            radioLogosCached = stations.count { it.status == RadioCacheStatus.CACHED },
+            radioLogosPending = stations.count { it.status == RadioCacheStatus.PENDING }
         )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = ArtworkCacheSummary()
+    )
 
     private val _serviceFeedback = MutableStateFlow<String?>(null)
     val serviceFeedback: StateFlow<String?> = _serviceFeedback.asStateFlow()
@@ -128,11 +153,31 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         canRepository.resetTripOdometer()
     }
 
+    // Unified Audio Source Switching (BT / Mobile vs Native FM/AM Radio)
+    fun selectRadioMode(enableRadio: Boolean) {
+        if (enableRadio) {
+            radioRepository.activateRadioSource()
+        } else {
+            radioRepository.setRadioUiActive(false)
+            mediaRepository.activateBluetoothAudio()
+        }
+    }
+
     // Media Controls
     fun onPlayPause() = mediaRepository.togglePlayPause()
     fun onNextTrack() = mediaRepository.skipToNext()
     fun onPreviousTrack() = mediaRepository.skipToPrevious()
     fun onSeekTo(positionMs: Long) = mediaRepository.seekTo(positionMs)
+
+    // Native Radio FM/AM Controls
+    fun onRadioSeekPrevious() = radioRepository.seekPrevious()
+    fun onRadioSeekNext() = radioRepository.seekNext()
+    fun onRadioStepPrevious() = radioRepository.stepPrevious()
+    fun onRadioStepNext() = radioRepository.stepNext()
+    fun onRadioToggleBand() = radioRepository.toggleBand()
+    fun onRadioTuneFraction(fraction: Float) = radioRepository.tuneByFraction(fraction)
+    fun onRadioSelectPreset(slot: Int) = radioRepository.selectPreset(slot)
+    fun onRadioSavePreset(slot: Int) = radioRepository.saveCurrentToPreset(slot)
 
     fun toggleSpatialDsp() {
         val next = !settings.value.spatialDspEnabled
@@ -280,16 +325,20 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             if (retryUnavailable) {
                 trackCacheDao.resetUnavailableToPending()
+                radioCacheDao.resetUnavailableToPending()
             }
             mediaRepository.syncAllPendingTracksImmediatelyIfWifi()
+            radioRepository.syncPendingRadioLogosIfWifi()
             MotionArtworkWorker.enqueueWifiOnlySync(app, replaceExisting = true)
         }
     }
 
     fun onResumeLifecycle() {
+        topwayCommandRepository.bind()
         canRepository.bind()
         mediaRepository.start()
         mediaRepository.refreshActiveSessions()
+        radioRepository.start()
         visualizerManager.start()
     }
 
@@ -301,7 +350,9 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         super.onCleared()
         visualizerManager.release()
         spatialDspManager.release()
+        radioRepository.stop()
         mediaRepository.stop()
         canRepository.unbind()
+        topwayCommandRepository.unbind()
     }
 }

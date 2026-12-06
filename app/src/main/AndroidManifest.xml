@@ -25,6 +25,9 @@
 
     <queries>
         <package android:name="com.tw.carinfoservice" />
+        <package android:name="com.tw.service.xt" />
+        <package android:name="com.tw.radio" />
+        <package android:name="com.tw.music" />
         <package android:name="com.zjinnova.zlink" />
         <package android:name="com.zjinnova.zlink5" />
         <package android:name="com.tw.car" />

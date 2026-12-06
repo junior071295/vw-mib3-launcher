@@ -1,5 +1,7 @@
 package com.vw.mib3.launcher.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,10 +29,12 @@ import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,30 +52,39 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.exoplayer.ExoPlayer
 import com.vw.mib3.launcher.data.media.NowPlayingState
+import com.vw.mib3.launcher.data.radio.RadioState
 import com.vw.mib3.launcher.ui.theme.VwColors
 
 /**
  * Full-height Hero "AHORA SUENA" Card shown on the right column of Home whenever
  * there is NO active navigation route — giving full vertical space and visual priority
- * to the large square album artwork (animated MP4 loop via shared ExoPlayer or static HD cover).
+ * to the large square album artwork or FM/AM Radio RDS logo/animated cover.
  */
 @Composable
 fun HeroNowPlayingCard(
     nowPlaying: NowPlayingState,
+    radioState: RadioState,
     sharedMotionPlayer: ExoPlayer?,
     notificationAccessGranted: Boolean,
     onArtworkClick: () -> Unit,
+    onSelectRadioMode: (Boolean) -> Unit,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
+    onRadioSeekPrev: () -> Unit,
+    onRadioToggleBand: () -> Unit,
+    onRadioSeekNext: () -> Unit,
     onOpenGoogleMaps: () -> Unit,
     onOpenWaze: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isRadio = radioState.isRadioAudioActive
+    val isActiveGlow = isRadio || nowPlaying.isPlaying
+
     MibPanel(
         modifier = modifier,
-        borderColor = if (nowPlaying.isPlaying) VwColors.GtiRed.copy(alpha = 0.78f) else VwColors.MetallicBorder
+        borderColor = if (isActiveGlow) VwColors.GtiRed.copy(alpha = 0.78f) else VwColors.MetallicBorder
     ) {
         Column(
             modifier = Modifier
@@ -80,33 +93,42 @@ fun HeroNowPlayingCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Header
+            // Header: Title + Compact Source Switcher (MÓVIL/BT | RADIO) + Expand icon
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "AHORA SUENA",
+                    text = if (isRadio) "RADIO ${radioState.band}" else "AHORA SUENA",
                     color = VwColors.PureWhite,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.2.sp
                 )
 
-                Icon(
-                    imageVector = Icons.Default.OpenInFull,
-                    contentDescription = "Expandir Ahora Suena",
-                    tint = VwColors.TextSecondary,
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clickable(onClick = onArtworkClick)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SourceModePill(
+                        isRadioSelected = isRadio,
+                        onSelectRadio = onSelectRadioMode
+                    )
+                    Icon(
+                        imageVector = Icons.Default.OpenInFull,
+                        contentDescription = "Expandir Ahora Suena",
+                        tint = VwColors.TextSecondary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable(onClick = onArtworkClick)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // HERO SQUARE ALBUM ARTWORK (takes the bulk of vertical height!)
+            // HERO SQUARE ARTWORK (Animated Apple Music cover, Station Logo, or Frequency Emblem)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -125,29 +147,37 @@ fun HeroNowPlayingCard(
                         )
                         .border(
                             width = 1.2.dp,
-                            color = if (nowPlaying.isPlaying) VwColors.GtiRed.copy(alpha = 0.65f) else VwColors.MetallicBorder,
+                            color = if (isActiveGlow) VwColors.GtiRed.copy(alpha = 0.65f) else VwColors.MetallicBorder,
                             shape = RoundedCornerShape(6.dp)
                         )
                         .clickable(onClick = onArtworkClick),
                     contentAlignment = Alignment.Center
                 ) {
-                    ArtworkContent(
-                        nowPlaying = nowPlaying,
-                        sharedMotionPlayer = sharedMotionPlayer,
-                        placeholderIconSizeDp = 76
-                    )
+                    if (isRadio) {
+                        RadioArtworkContent(
+                            radioState = radioState,
+                            sharedMotionPlayer = sharedMotionPlayer,
+                            largeMode = true
+                        )
+                    } else {
+                        ArtworkContent(
+                            nowPlaying = nowPlaying,
+                            sharedMotionPlayer = sharedMotionPlayer,
+                            placeholderIconSizeDp = 76
+                        )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Track Title & Artist
+            // Title & Subtitle (Song/Artist OR Station/RDS)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = nowPlaying.title,
+                    text = if (isRadio) radioState.displayTitle else nowPlaying.title,
                     color = VwColors.PureWhite,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
@@ -158,7 +188,7 @@ fun HeroNowPlayingCard(
                 )
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = nowPlaying.artist,
+                    text = if (isRadio) radioState.displaySubtitle else nowPlaying.artist,
                     color = VwColors.TextSecondary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Normal,
@@ -171,7 +201,8 @@ fun HeroNowPlayingCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Red Progress Bar + Timestamps
+            // Red Progress / Frequency Dial Bar
+            val barProgress = if (isRadio) radioState.frequencyProgress else nowPlaying.progress
             Column(modifier = Modifier.fillMaxWidth()) {
                 Canvas(
                     modifier = Modifier
@@ -180,12 +211,35 @@ fun HeroNowPlayingCard(
                 ) {
                     val r = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
                     drawRoundRect(color = Color(0xFF2E3035), size = size, cornerRadius = r)
-                    val fillW = size.width * nowPlaying.progress
+                    val fillW = size.width * barProgress
                     if (fillW > 0f) {
                         drawRoundRect(color = VwColors.GtiRed, size = Size(fillW, size.height), cornerRadius = r)
                     }
                 }
-                if (nowPlaying.durationMs > 0L) {
+                if (isRadio) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = if (radioState.isAmBand) "530 kHz" else "87.5 MHz",
+                            color = VwColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            text = "${radioState.formattedFrequency} ${if (radioState.isAmBand) "kHz" else "MHz"}",
+                            color = VwColors.GtiRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (radioState.isAmBand) "1710 kHz" else "108.0 MHz",
+                            color = VwColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                } else if (nowPlaying.durationMs > 0L) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -207,7 +261,7 @@ fun HeroNowPlayingCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Large Pure-White Transport Controls
+            // Large Pure-White Automotive Controls (Playback OR Radio Seek/Band)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -217,42 +271,63 @@ fun HeroNowPlayingCard(
                     modifier = Modifier
                         .size(58.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onPrevious),
+                        .clickable(onClick = if (isRadio) onRadioSeekPrev else onPrevious),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.FastRewind,
-                        contentDescription = "Anterior",
+                        contentDescription = if (isRadio) "Buscar anterior" else "Anterior",
                         tint = VwColors.PureWhite,
                         modifier = Modifier.size(42.dp)
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onPlayPause),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (nowPlaying.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (nowPlaying.isPlaying) "Pausar" else "Reproducir",
-                        tint = VwColors.PureWhite,
-                        modifier = Modifier.size(52.dp)
-                    )
+                if (isRadio) {
+                    Box(
+                        modifier = Modifier
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(VwColors.DeepBlack.copy(alpha = 0.85f))
+                            .border(1.dp, VwColors.GtiRed.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                            .clickable(onClick = onRadioToggleBand)
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (radioState.isAmBand) "AM · FM" else "FM · AM",
+                            color = VwColors.PureWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.0.sp
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onPlayPause),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (nowPlaying.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (nowPlaying.isPlaying) "Pausar" else "Reproducir",
+                            tint = VwColors.PureWhite,
+                            modifier = Modifier.size(52.dp)
+                        )
+                    }
                 }
 
                 Box(
                     modifier = Modifier
                         .size(58.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onNext),
+                        .clickable(onClick = if (isRadio) onRadioSeekNext else onNext),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.FastForward,
-                        contentDescription = "Siguiente",
+                        contentDescription = if (isRadio) "Buscar siguiente" else "Siguiente",
                         tint = VwColors.PureWhite,
                         modifier = Modifier.size(42.dp)
                     )
@@ -272,17 +347,17 @@ fun HeroNowPlayingCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Smartphone,
+                        imageVector = if (isRadio) Icons.Default.Radio else Icons.Default.Smartphone,
                         contentDescription = null,
-                        tint = VwColors.TextMuted,
+                        tint = if (isRadio) VwColors.GtiRed else VwColors.TextMuted,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (nowPlaying.hasActiveSession) {
-                            "Conectado vía ${nowPlaying.sourceLabel}"
-                        } else {
-                            nowPlaying.sourceLabel
+                        text = when {
+                            isRadio -> "Sintonizador nativo ${radioState.band} · Tocar carátula para dial"
+                            nowPlaying.hasActiveSession -> "Conectado vía ${nowPlaying.sourceLabel}"
+                            else -> nowPlaying.sourceLabel
                         },
                         color = VwColors.TextSecondary,
                         fontSize = 12.sp,
@@ -295,7 +370,7 @@ fun HeroNowPlayingCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (!notificationAccessGranted) {
+                    if (!notificationAccessGranted && !isRadio) {
                         MiniNavChip(
                             label = "Permisos",
                             accent = true,
@@ -317,18 +392,26 @@ fun HeroNowPlayingCard(
 @Composable
 fun NowPlayingCard(
     nowPlaying: NowPlayingState,
+    radioState: RadioState,
     sharedMotionPlayer: ExoPlayer?,
     notificationAccessGranted: Boolean,
     onArtworkClick: () -> Unit,
+    onSelectRadioMode: (Boolean) -> Unit,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
+    onRadioSeekPrev: () -> Unit,
+    onRadioToggleBand: () -> Unit,
+    onRadioSeekNext: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isRadio = radioState.isRadioAudioActive
+    val isActiveGlow = isRadio || nowPlaying.isPlaying
+
     MibPanel(
         modifier = modifier,
-        borderColor = if (nowPlaying.isPlaying) VwColors.GtiRed.copy(alpha = 0.72f) else VwColors.MetallicBorder
+        borderColor = if (isActiveGlow) VwColors.GtiRed.copy(alpha = 0.72f) else VwColors.MetallicBorder
     ) {
         Column(
             modifier = Modifier
@@ -342,21 +425,30 @@ fun NowPlayingCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "AHORA SUENA",
+                    text = if (isRadio) "RADIO ${radioState.band}" else "AHORA SUENA",
                     color = VwColors.PureWhite,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.0.sp
                 )
 
-                Icon(
-                    imageVector = Icons.Default.OpenInFull,
-                    contentDescription = "Expandir Ahora Suena",
-                    tint = VwColors.TextSecondary,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .clickable(onClick = onArtworkClick)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SourceModePill(
+                        isRadioSelected = isRadio,
+                        onSelectRadio = onSelectRadioMode
+                    )
+                    Icon(
+                        imageVector = Icons.Default.OpenInFull,
+                        contentDescription = "Expandir Ahora Suena",
+                        tint = VwColors.TextSecondary,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable(onClick = onArtworkClick)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -381,11 +473,19 @@ fun NowPlayingCard(
                         .clickable(onClick = onArtworkClick),
                     contentAlignment = Alignment.Center
                 ) {
-                    ArtworkContent(
-                        nowPlaying = nowPlaying,
-                        sharedMotionPlayer = sharedMotionPlayer,
-                        placeholderIconSizeDp = 44
-                    )
+                    if (isRadio) {
+                        RadioArtworkContent(
+                            radioState = radioState,
+                            sharedMotionPlayer = sharedMotionPlayer,
+                            largeMode = false
+                        )
+                    } else {
+                        ArtworkContent(
+                            nowPlaying = nowPlaying,
+                            sharedMotionPlayer = sharedMotionPlayer,
+                            placeholderIconSizeDp = 44
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(18.dp))
@@ -402,7 +502,7 @@ fun NowPlayingCard(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = nowPlaying.title,
+                            text = if (isRadio) radioState.displayTitle else nowPlaying.title,
                             color = VwColors.PureWhite,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Medium,
@@ -413,7 +513,7 @@ fun NowPlayingCard(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = nowPlaying.artist,
+                            text = if (isRadio) radioState.displaySubtitle else nowPlaying.artist,
                             color = VwColors.TextSecondary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Normal,
@@ -433,7 +533,7 @@ fun NowPlayingCard(
                             modifier = Modifier
                                 .size(52.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable(onClick = onPrevious),
+                                .clickable(onClick = if (isRadio) onRadioSeekPrev else onPrevious),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -444,26 +544,46 @@ fun NowPlayingCard(
                             )
                         }
 
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable(onClick = onPlayPause),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (nowPlaying.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (nowPlaying.isPlaying) "Pausar" else "Reproducir",
-                                tint = VwColors.PureWhite,
-                                modifier = Modifier.size(46.dp)
-                            )
+                        if (isRadio) {
+                            Box(
+                                modifier = Modifier
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(VwColors.DeepBlack.copy(alpha = 0.85f))
+                                    .border(1.dp, VwColors.GtiRed.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onRadioToggleBand)
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = radioState.band,
+                                    color = VwColors.PureWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onPlayPause),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (nowPlaying.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (nowPlaying.isPlaying) "Pausar" else "Reproducir",
+                                    tint = VwColors.PureWhite,
+                                    modifier = Modifier.size(46.dp)
+                                )
+                            }
                         }
 
                         Box(
                             modifier = Modifier
                                 .size(52.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable(onClick = onNext),
+                                .clickable(onClick = if (isRadio) onRadioSeekNext else onNext),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -475,6 +595,7 @@ fun NowPlayingCard(
                         }
                     }
 
+                    val barProgress = if (isRadio) radioState.frequencyProgress else nowPlaying.progress
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -482,7 +603,7 @@ fun NowPlayingCard(
                     ) {
                         val r = CornerRadius(2.dp.toPx(), 2.dp.toPx())
                         drawRoundRect(color = Color(0xFF2E3035), size = size, cornerRadius = r)
-                        val fillW = size.width * nowPlaying.progress
+                        val fillW = size.width * barProgress
                         if (fillW > 0f) {
                             drawRoundRect(color = VwColors.GtiRed, size = Size(fillW, size.height), cornerRadius = r)
                         }
@@ -502,17 +623,17 @@ fun NowPlayingCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Smartphone,
+                        imageVector = if (isRadio) Icons.Default.Radio else Icons.Default.Smartphone,
                         contentDescription = null,
-                        tint = VwColors.TextMuted,
+                        tint = if (isRadio) VwColors.GtiRed else VwColors.TextMuted,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (nowPlaying.hasActiveSession) {
-                            "Conectado vía ${nowPlaying.sourceLabel}"
-                        } else {
-                            nowPlaying.sourceLabel
+                        text = when {
+                            isRadio -> "${radioState.formattedFrequency} ${if (radioState.isAmBand) "kHz" else "MHz"} · RDS"
+                            nowPlaying.hasActiveSession -> "Conectado vía ${nowPlaying.sourceLabel}"
+                            else -> nowPlaying.sourceLabel
                         },
                         color = VwColors.TextSecondary,
                         fontSize = 12.sp,
@@ -521,7 +642,7 @@ fun NowPlayingCard(
                     )
                 }
 
-                if (!notificationAccessGranted) {
+                if (!notificationAccessGranted && !isRadio) {
                     Text(
                         text = "Habilitar permiso",
                         color = VwColors.GtiRed,
@@ -530,6 +651,121 @@ fun NowPlayingCard(
                         modifier = Modifier.clickable(onClick = onOpenNotificationSettings)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun SourceModePill(
+    isRadioSelected: Boolean,
+    onSelectRadio: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val btBg by animateColorAsState(
+        targetValue = if (!isRadioSelected) VwColors.GtiRed.copy(alpha = 0.25f) else Color.Transparent,
+        animationSpec = tween(180),
+        label = "src_bt_bg"
+    )
+    val radioBg by animateColorAsState(
+        targetValue = if (isRadioSelected) VwColors.GtiRed.copy(alpha = 0.25f) else Color.Transparent,
+        animationSpec = tween(180),
+        label = "src_radio_bg"
+    )
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(VwColors.DeepBlack.copy(alpha = 0.9f))
+            .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(3.dp))
+                .background(btBg)
+                .clickable { onSelectRadio(false) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "BT / MÓVIL",
+                color = if (!isRadioSelected) VwColors.PureWhite else VwColors.TextMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(3.dp))
+                .background(radioBg)
+                .clickable { onSelectRadio(true) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "RADIO",
+                color = if (isRadioSelected) VwColors.PureWhite else VwColors.TextMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp
+            )
+        }
+    }
+}
+
+@Composable
+internal fun RadioArtworkContent(
+    radioState: RadioState,
+    sharedMotionPlayer: ExoPlayer?,
+    largeMode: Boolean
+) {
+    val stationBitmap = radioState.stationLogoBitmap
+    when {
+        sharedMotionPlayer != null -> {
+            MotionArtworkSurface(
+                exoPlayer = sharedMotionPlayer,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        stationBitmap != null -> {
+            val img = remember(stationBitmap) { stationBitmap.asImageBitmap() }
+            Image(
+                bitmap = img,
+                contentDescription = "Logo de estación de radio",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        else -> {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Radio,
+                    contentDescription = "Radio FM",
+                    tint = VwColors.GtiRed,
+                    modifier = Modifier.size(if (largeMode) 48.dp else 28.dp)
+                )
+                Spacer(modifier = Modifier.height(if (largeMode) 8.dp else 4.dp))
+                Text(
+                    text = radioState.formattedFrequency,
+                    color = VwColors.PureWhite,
+                    fontSize = if (largeMode) 42.sp else 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-1.0).sp
+                )
+                Text(
+                    text = "${radioState.band} · ${if (radioState.isAmBand) "kHz" else "MHz"}",
+                    color = VwColors.GtiRed,
+                    fontSize = if (largeMode) 13.sp else 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp
+                )
             }
         }
     }
