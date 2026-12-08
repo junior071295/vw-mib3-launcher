@@ -78,9 +78,17 @@ fun HomeScreen(
     AnimatedContent(
         targetState = isNowPlayingExpanded,
         transitionSpec = {
-            (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240)))
+            (fadeIn(com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultEffectsFloat()) +
+                scaleIn(
+                    initialScale = 0.93f,
+                    animationSpec = com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultSpatialFloat()
+                ))
                 .togetherWith(
-                    fadeOut(tween(170)) + scaleOut(targetScale = 0.98f, animationSpec = tween(170))
+                    fadeOut(com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultEffectsFloat()) +
+                        scaleOut(
+                            targetScale = 0.95f,
+                            animationSpec = com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultSpatialFloat()
+                        )
                 )
         },
         label = "home_expand_transition",

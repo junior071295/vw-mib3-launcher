@@ -262,57 +262,61 @@ fun ExpandedNowPlayingView(
                                 onSelectRadio = onSelectRadioMode
                             )
 
-                            // Tactile AUDIO ESPACIAL Toggle Badge
+                            // Tactile M3 Expressive AUDIO ESPACIAL Toggle Pill
+                            com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+                                onClick = onToggleSpatialDsp,
+                                selected = spatialDspEnabled,
+                                restCornerRadius = 14.dp,
+                                pressedCornerRadius = 7.dp
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SurroundSound,
+                                        contentDescription = "Audio Espacial",
+                                        tint = if (spatialDspEnabled) VwColors.GtiRed else VwColors.TextMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "AUDIO ESPACIAL",
+                                        color = if (spatialDspEnabled) VwColors.PureWhite else VwColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.0.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        // Expressive Collapse Pill
+                        com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+                            onClick = onCollapse,
+                            restCornerRadius = 14.dp,
+                            pressedCornerRadius = 7.dp,
+                            backgroundColor = VwColors.GraphiteActive
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(spatialBg)
-                                    .border(1.dp, spatialBorder, RoundedCornerShape(4.dp))
-                                    .clickable(onClick = onToggleSpatialDsp)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.SurroundSound,
-                                    contentDescription = "Audio Espacial",
-                                    tint = if (spatialDspEnabled) VwColors.GtiRed else VwColors.TextMuted,
+                                    imageVector = Icons.Default.CloseFullscreen,
+                                    contentDescription = "Volver a Inicio",
+                                    tint = VwColors.PureWhite,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "AUDIO ESPACIAL",
-                                    color = if (spatialDspEnabled) VwColors.PureWhite else VwColors.TextSecondary,
+                                    text = "CONTRAER",
+                                    color = VwColors.PureWhite,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.0.sp
+                                    letterSpacing = 0.9.sp
                                 )
                             }
-                        }
-
-                        // Collapse Button
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(VwColors.GraphiteActive)
-                                .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(4.dp))
-                                .clickable(onClick = onCollapse)
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CloseFullscreen,
-                                contentDescription = "Volver a Inicio",
-                                tint = VwColors.PureWhite,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "CONTRAER",
-                                color = VwColors.PureWhite,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.9.sp
-                            )
                         }
                     }
 
@@ -412,49 +416,43 @@ fun ExpandedNowPlayingView(
                             }
                         }
 
-                        // 6 Tactile VW MIB3 Radio Presets (Tap to tune, Long-press to save)
+                        // 6 Tactile VW MIB3 × M3 Expressive Radio Presets (Tap to tune, Long-press to save)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             radioState.presets.forEach { preset ->
                                 val selected = radioState.activePresetSlot == preset.slot
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
+                                com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+                                    onClick = { onRadioSelectPreset(preset.slot) },
+                                    onLongClick = { onRadioSavePreset(preset.slot) },
+                                    selected = selected,
+                                    restCornerRadius = if (selected) 16.dp else 12.dp,
+                                    pressedCornerRadius = 7.dp,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(54.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(
-                                            if (selected) VwColors.GtiRed.copy(alpha = 0.22f)
-                                            else VwColors.DeepBlack.copy(alpha = 0.85f)
-                                        )
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (selected) VwColors.GtiRed else VwColors.MetallicBorder,
-                                            shape = RoundedCornerShape(4.dp)
-                                        )
-                                        .combinedClickable(
-                                            onClick = { onRadioSelectPreset(preset.slot) },
-                                            onLongClick = { onRadioSavePreset(preset.slot) }
-                                        )
-                                        .padding(horizontal = 4.dp)
+                                        .height(56.dp)
                                 ) {
-                                    Text(
-                                        text = preset.formattedFrequency,
-                                        color = VwColors.PureWhite,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = preset.label.ifBlank { "P${preset.slot + 1}" },
-                                        color = if (selected) VwColors.GtiRed else VwColors.TextMuted,
-                                        fontSize = 10.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = preset.formattedFrequency,
+                                            color = VwColors.PureWhite,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = preset.label.ifBlank { "P${preset.slot + 1}" },
+                                            color = if (selected) VwColors.GtiRed else VwColors.TextMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -586,58 +584,38 @@ fun ExpandedNowPlayingView(
                             horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(76.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(VwColors.DeepBlack.copy(alpha = 0.72f))
-                                    .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(6.dp))
-                                    .clickable(onClick = onPrevious),
-                                contentAlignment = Alignment.Center
+                            com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+                                onClick = onPrevious,
+                                restCornerRadius = 20.dp,
+                                pressedCornerRadius = 11.dp,
+                                modifier = Modifier.size(76.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.FastRewind,
                                     contentDescription = "Anterior",
                                     tint = VwColors.PureWhite,
-                                    modifier = Modifier.size(44.dp)
+                                    modifier = Modifier.size(42.dp)
                                 )
                             }
 
-                            Box(
-                                modifier = Modifier
-                                    .size(88.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(VwColors.GraphiteActive)
-                                    .border(1.5.dp, VwColors.GtiRed, RoundedCornerShape(6.dp))
-                                    .clickable(onClick = onPlayPause),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (nowPlaying.isPlaying) {
-                                        Icons.Default.Pause
-                                    } else {
-                                        Icons.Default.PlayArrow
-                                    },
-                                    contentDescription = if (nowPlaying.isPlaying) "Pausar" else "Reproducir",
-                                    tint = VwColors.PureWhite,
-                                    modifier = Modifier.size(54.dp)
-                                )
-                            }
+                            com.vw.mib3.launcher.ui.theme.ExpressivePlayPauseButton(
+                                isPlaying = nowPlaying.isPlaying,
+                                onClick = onPlayPause,
+                                sizeDp = 90.dp,
+                                iconSizeDp = 50.dp
+                            )
 
-                            Box(
-                                modifier = Modifier
-                                    .size(76.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(VwColors.DeepBlack.copy(alpha = 0.72f))
-                                    .border(1.dp, VwColors.MetallicBorder, RoundedCornerShape(6.dp))
-                                    .clickable(onClick = onNext),
-                                contentAlignment = Alignment.Center
+                            com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+                                onClick = onNext,
+                                restCornerRadius = 20.dp,
+                                pressedCornerRadius = 11.dp,
+                                modifier = Modifier.size(76.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.FastForward,
                                     contentDescription = "Siguiente",
                                     tint = VwColors.PureWhite,
-                                    modifier = Modifier.size(44.dp)
+                                    modifier = Modifier.size(42.dp)
                                 )
                             }
                         }
@@ -656,18 +634,12 @@ private fun RadioControlTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Box(
-        modifier = modifier
-            .height(62.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (highlighted) VwColors.GraphiteActive else VwColors.DeepBlack.copy(alpha = 0.75f))
-            .border(
-                width = if (highlighted) 1.5.dp else 1.dp,
-                color = if (highlighted) VwColors.GtiRed else VwColors.MetallicBorder,
-                shape = RoundedCornerShape(6.dp)
-            )
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
+    com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+        onClick = onClick,
+        selected = highlighted,
+        restCornerRadius = if (highlighted) 22.dp else 16.dp,
+        pressedCornerRadius = 9.dp,
+        modifier = modifier.height(62.dp)
     ) {
         if (icon != null) {
             Icon(

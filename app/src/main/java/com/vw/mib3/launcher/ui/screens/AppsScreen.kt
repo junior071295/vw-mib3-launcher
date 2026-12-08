@@ -263,37 +263,39 @@ private fun AppLauncherTile(
     app: InstalledAppItem,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(6.dp)
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+    com.vw.mib3.launcher.ui.theme.ExpressiveVwButton(
+        onClick = onClick,
+        restCornerRadius = 16.dp,
+        pressedCornerRadius = 9.dp,
+        backgroundColor = Color(0xCC0A0B0D),
         modifier = Modifier
             .fillMaxWidth()
             .height(124.dp)
-            .clip(shape)
-            .background(Color(0xCC0A0B0D))
-            .border(1.dp, VwColors.MetallicBorder, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp)
     ) {
-        Image(
-            bitmap = app.icon,
-            contentDescription = app.label,
-            modifier = Modifier
-                .size(56.dp)
-                .clip(RoundedCornerShape(10.dp))
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = app.label,
-            color = VwColors.PureWhite,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            textAlign = TextAlign.Center,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            lineHeight = 16.sp
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+        ) {
+            Image(
+                bitmap = app.icon,
+                contentDescription = app.label,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(14.dp))
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = app.label,
+                color = VwColors.PureWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                lineHeight = 16.sp
+            )
+        }
     }
 }
 

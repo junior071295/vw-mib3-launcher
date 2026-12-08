@@ -389,12 +389,18 @@ private fun VwMib3LauncherRoot(
                         val movingRight = targetState.ordinal > initialState.ordinal
                         val offsetSign = if (movingRight) 1 else -1
                         (slideInHorizontally(
-                            animationSpec = tween(260),
-                            initialOffsetX = { fullWidth -> offsetSign * (fullWidth / 8) }
-                        ) + fadeIn(tween(240))) togetherWith (slideOutHorizontally(
-                            animationSpec = tween(200),
-                            targetOffsetX = { fullWidth -> -offsetSign * (fullWidth / 10) }
-                        ) + fadeOut(tween(180)))
+                            animationSpec = com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultSpatialIntOffset(),
+                            initialOffsetX = { fullWidth -> offsetSign * (fullWidth / 7) }
+                        ) + androidx.compose.animation.scaleIn(
+                            initialScale = 0.96f,
+                            animationSpec = com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultSpatialFloat()
+                        ) + fadeIn(com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultEffectsFloat())) togetherWith (slideOutHorizontally(
+                            animationSpec = com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultSpatialIntOffset(),
+                            targetOffsetX = { fullWidth -> -offsetSign * (fullWidth / 9) }
+                        ) + androidx.compose.animation.scaleOut(
+                            targetScale = 0.96f,
+                            animationSpec = com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultSpatialFloat()
+                        ) + fadeOut(com.vw.mib3.launcher.ui.theme.VwExpressiveMotion.defaultEffectsFloat()))
                     },
                     label = "mib3_tab_transition"
                 ) { currentTab ->
