@@ -166,7 +166,7 @@ class CabinAutoEqEngine(
     }
 
     fun setBandGain(bandIndex: Int, gainDb: Float): List<Float> {
-        val clamped = gainDb.coerceIn(-MAX_CORRECTION_DB, MAX_CORRECTION_DB)
+        val clamped = gainDb.coerceIn(-10.0f, 10.0f)
         val updated = _state.value.appliedGainsDb.toMutableList()
         if (bandIndex in updated.indices) {
             updated[bandIndex] = clamped

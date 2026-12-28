@@ -41,12 +41,15 @@ class TopwayHardwareDspController(private val context: Context) {
         private const val TAG = "TopwayHardwareDsp"
         private const val HANDLER_NAME = "VwMib3AutoEqDsp"
         private const val MSG_EQ = 0x0101
+        private const val MSG_MCU_VER = 0x010a
+        private const val MSG_MCU_READY = 0x0112
         private const val MSG_DSP_QUERY = 0xfff1
 
         val BAND_FREQS_HZ = intArrayOf(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 
+        // Exact channel table from com.tw.eq.a.g.open() (0b9080: 0x0101, 0x010a, 0x0112...)
         private val EQ_CHANNELS = shortArrayOf(
-            0x0101, 0x0102, 0x0104, 0x0105, 0x9e00.toShort()
+            0x0101, 0x010a, 0x0112, 0x0201, 0x9e00.toShort()
         )
 
         /**
@@ -145,31 +148,58 @@ class TopwayHardwareDspController(private val context: Context) {
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var fallbackEqualizer: Equalizer? = null
     private var detectedChip: TopwayDspChip = TopwayDspChip.ANDROID_GLOBAL
+    private var chipConfirmedFromMcu = false
+    private var detectedChipCode: Int = -1
     private var rohmSampleRate = 48000
+    private var lastAppliedGains: List<Float> = List(10) { 0f }
+    private var lastAppliedEnabled: Boolean = false
 
     private val _dspStatus = MutableStateFlow("Detectando DSP...")
     val dspStatus: StateFlow<String> = _dspStatus.asStateFlow()
 
     private val dspHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            if (msg.what == MSG_EQ) {
-                val chipCode = msg.arg1
-                val mapped = when (chipCode) {
-                    6 -> TopwayDspChip.ROHM_BU32107
-                    7, 8 -> TopwayDspChip.AK7604
-                    3 -> TopwayDspChip.PT2313
-                    else -> if (twUtil.isOpened) TopwayDspChip.ROHM_BU32107 else TopwayDspChip.ANDROID_GLOBAL
+            when (msg.what) {
+                MSG_MCU_READY -> {
+                    // Exact EQChoiceActivity.b.handleMessage (0b4060): on 0x0112, query 0x010a!
+                    if (twUtil.isOpened) {
+                        twUtil.write(MSG_MCU_VER, 0xFF)
+                    }
                 }
-                if (chipCode in listOf(3, 6, 7, 8, 9)) {
-                    detectedChip = mapped
-                    _dspStatus.value = detectedChip.displayName
+
+                MSG_MCU_VER -> {
+                    // Exact EQChoiceActivity.b.handleMessage (0b4092..0b40d2):
+                    // arg1 == 0, obj = MCU version string -> split("-")[3].substring(3, 4).toInt(16) = DSP chip ID!
+                    if (msg.arg1 == 0) {
+                        val verStr = (msg.obj as? String)?.trim().orEmpty()
+                        val parts = verStr.split("-")
+                        val chipCode = if (parts.size > 3 && parts[3].length >= 4) {
+                            parts[3].substring(3, 4).toIntOrNull(16) ?: -1
+                        } else {
+                            -1
+                        }
+                        if (chipCode >= 0) {
+                            detectedChipCode = chipCode
+                            chipConfirmedFromMcu = true
+                            detectedChip = when (chipCode) {
+                                6 -> TopwayDspChip.ROHM_BU32107
+                                7, 8 -> TopwayDspChip.AK7604
+                                3 -> TopwayDspChip.PT2313
+                                else -> TopwayDspChip.ASP3702
+                            }
+                            _dspStatus.value = "${detectedChip.displayName} [ID=$chipCode]"
+                            Log.i(TAG, "Confirmed TS10 Hardware DSP from 0x010a ('$verStr'): ID=$chipCode -> $detectedChip")
+                            if (lastAppliedEnabled) {
+                                apply10BandGains(lastAppliedGains, true)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     fun start() {
-        // 1. Check Topway's own system setting EQ_SETTINGS (verified in EQChoiceActivity.onResume)
         val eqSettingCode = try {
             Settings.System.getInt(context.contentResolver, "EQ_SETTINGS", -1)
         } catch (_: Exception) {
@@ -182,11 +212,13 @@ class TopwayHardwareDspController(private val context: Context) {
                 6 -> TopwayDspChip.ROHM_BU32107
                 7, 8 -> TopwayDspChip.AK7604
                 3 -> TopwayDspChip.PT2313
-                else -> TopwayDspChip.ROHM_BU32107 // TS10 default hardware DSP
+                else -> TopwayDspChip.ROHM_BU32107
             }
+            // Exact EQChoiceActivity startup query: 0xfff1 + 0x010a 0xFF + 0x0101 0xFF
             twUtil.write(MSG_DSP_QUERY)
+            twUtil.write(MSG_MCU_VER, 0xFF)
             twUtil.write(MSG_EQ, 0xFF)
-            _dspStatus.value = detectedChip.displayName
+            _dspStatus.value = "${detectedChip.displayName} (esperando ID...)"
             Log.i(TAG, "Connected to Topway Hardware DSP: ${detectedChip.displayName} (EQ_SETTINGS=$eqSettingCode)")
         } else {
             detectedChip = TopwayDspChip.ANDROID_GLOBAL
@@ -196,19 +228,26 @@ class TopwayHardwareDspController(private val context: Context) {
     }
 
     /**
-     * Applies 10-band EQ gains (`[-6.0f..+6.0f]` dB for `31 Hz .. 16 kHz`) to BOTH:
-     * - Topway Hardware DSP chip (equalizes Radio FM/AM, Bluetooth, ZLink, AND Android apps!), AND
-     * - Android global `DynamicsProcessing` / `Equalizer` when hardware DSP is not connected.
+     * Applies 10-band EQ gains (`[-10.0f..+10.0f]` dB for `31 Hz .. 16 kHz`) to:
+     * - Topway Hardware DSP chip via `0x0101` (equalizes Radio FM/AM, Bluetooth, ZLink, AND Android apps!), AND
+     * - Android global `DynamicsProcessing` / `Equalizer` (`session 0`) when hardware DSP isn't confirmed yet
+     *   so Android streaming apps (Spotify, YT Music, etc.) ALWAYS reflect EQ changes immediately!
      */
     fun apply10BandGains(gainsDb: List<Float>, enabled: Boolean) {
         val safeGains = List(10) { idx ->
-            if (enabled) (gainsDb.getOrElse(idx) { 0f }).coerceIn(-6.0f, 6.0f) else 0f
+            if (enabled) (gainsDb.getOrElse(idx) { 0f }).coerceIn(-10.0f, 10.0f) else 0f
         }
+        lastAppliedGains = safeGains
+        lastAppliedEnabled = enabled
 
         if (twUtil.isOpened) {
             applyToTopwayHardwareDsp(safeGains)
-        } else {
+        }
+        // Always mirror to Android global AudioFx if hardware chip ID wasn't confirmed (or not on Topway)
+        if (!chipConfirmedFromMcu) {
             applyToAndroidGlobalAudioFx(safeGains, enabled)
+        } else {
+            releaseAndroidFx()
         }
     }
 
@@ -219,24 +258,28 @@ class TopwayHardwareDspController(private val context: Context) {
 
             when (detectedChip) {
                 TopwayDspChip.ROHM_BU32107 -> {
-                    // ROHM BU32107: 16 hardware parametric bands; map our 10 acoustic bands cleanly!
-                    // Raw value 0..28 where 14 = 0 dB
+                    // Exact ROHM BU32107 write verified in Lg/d/a/c;.handleMessage (0e4e78..0e4e86):
+                    // 1) write(0x0101, bandIdx(1..16), rawVal(0..28, 14=0dB), biquad20Bytes)
+                    // 2) write(0x0101, bandIdx + 16, qRaw(14 = Q 1.4))
                     for (i in 0 until 10) {
                         val db = gainsDb[i].toDouble()
                         val rawVal = (db.roundToInt() + 14).coerceIn(0, 28)
                         val biquad = computeRohmBiquadBytes(
                             sampleRate = rohmSampleRate,
                             gainDb = db,
-                            qFactor = 1.41,
+                            qFactor = 1.4,
                             freqHz = BAND_FREQS_HZ[i]
                         )
-                        // Band index 1..10
-                        twUtil.write(MSG_EQ, i + 1, rawVal, biquad)
+                        val bandIdx = i + 1
+                        twUtil.write(MSG_EQ, bandIdx, rawVal, biquad)
+                        twUtil.write(MSG_EQ, bandIdx + 16, 14)
                     }
                 }
 
                 TopwayDspChip.AK7604 -> {
-                    // AK7604: raw value 0..240 where 120 = 0 dB (0.1 dB steps)
+                    // Exact AK7604 write verified in EQService.E & 04685e..04687c:
+                    // 1) write(0x0101, bandIdx(1..16), rawVal(0..240, 120=0dB), biquad30Bytes)
+                    // 2) write(0x0101, bandIdx + 16, qRaw(22 = Q 2.2))
                     for (i in 0 until 10) {
                         val db = gainsDb[i].toDouble()
                         val rawVal = ((db * 10.0).roundToInt() + 120).coerceIn(0, 240)
@@ -246,7 +289,9 @@ class TopwayHardwareDspController(private val context: Context) {
                             qFactor = 2.2,
                             freqHz = BAND_FREQS_HZ[i]
                         )
-                        twUtil.write(MSG_EQ, i + 1, rawVal, biquad)
+                        val bandIdx = i + 1
+                        twUtil.write(MSG_EQ, bandIdx, rawVal, biquad)
+                        twUtil.write(MSG_EQ, bandIdx + 16, 22)
                     }
                 }
 
@@ -261,14 +306,14 @@ class TopwayHardwareDspController(private val context: Context) {
                 }
 
                 else -> {
-                    // Standard Topway multi-band EQ (center 12)
+                    // ASP3702 / Standard Topway multi-band EQ (center 12)
                     for (i in 0 until 10) {
                         val rawVal = (gainsDb[i].roundToInt() + 12).coerceIn(0, 24)
                         twUtil.write(MSG_EQ, i + 1, rawVal)
                     }
                 }
             }
-            Log.i(TAG, "Applied 10-band Auto-EQ to ${detectedChip.displayName}: ${gainsDb.map { "%.1f".format(it) }}")
+            Log.i(TAG, "Applied 10-band Auto-EQ to ${detectedChip.displayName} (ID=$detectedChipCode): ${gainsDb.map { "%.1f".format(it) }}")
         } catch (e: Exception) {
             Log.w(TAG, "Hardware DSP write failed, falling back to Android AudioFx: ${e.message}")
             applyToAndroidGlobalAudioFx(gainsDb, gainsDb.any { it != 0f })
