@@ -171,12 +171,14 @@ class CabinAutoEqEngine(
             val settleMs: Long
         )
 
+        // 5 real system volume steps (25% -> 85% with -6 dBFS sine = same continuous RMS power as 100% music,
+        // avoiding TS10 12V amp brownout / thermal protection during continuous sine tones!)
         private val VOLUME_STEPS = listOf(
-            VolumeStep(1, "Vol 1/5 · 25% (Suave)", 0.25f, 0.52, 300L, 90L),
-            VolumeStep(2, "Vol 2/5 · 45% (Normal)", 0.45f, 0.55, 310L, 95L),
-            VolumeStep(3, "Vol 3/5 · 65% (Medio-Alto)", 0.65f, 0.58, 310L, 95L),
-            VolumeStep(4, "Vol 4/5 · 82% (Alto)", 0.82f, 0.62, 320L, 95L),
-            VolumeStep(5, "Vol 5/5 · 95% (Máximo)", 0.95f, 0.68, 310L, 95L)
+            VolumeStep(1, "Vol 1/5 · 25% (Suave)", 0.25f, 0.35, 290L, 85L),
+            VolumeStep(2, "Vol 2/5 · 42% (Normal)", 0.42f, 0.38, 300L, 90L),
+            VolumeStep(3, "Vol 3/5 · 58% (Medio-Alto)", 0.58f, 0.42, 300L, 90L),
+            VolumeStep(4, "Vol 4/5 · 72% (Alto)", 0.72f, 0.45, 300L, 90L),
+            VolumeStep(5, "Vol 5/5 · 85% (Máximo seguro)", 0.85f, 0.48, 290L, 90L)
         )
     }
 
@@ -250,9 +252,9 @@ class CabinAutoEqEngine(
         val dynEnabled = dynPrefs.getBoolean("dynamic_vol_eq", true)
         val satCsv = dynPrefs.getString("sat_scores", null)
         val onsetCsv = dynPrefs.getString("sat_onsets", null)
-        val satList = satCsv?.split(",")?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 10 }
+        val satList = satCsv?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }?.takeIf { it.size == 10 }
             ?: List(10) { 0f }
-        val onsetList = onsetCsv?.split(",")?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 10 }
+        val onsetList = onsetCsv?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }?.takeIf { it.size == 10 }
             ?: List(10) { 0.85f }
         _state.update {
             it.copy(
@@ -270,8 +272,8 @@ class CabinAutoEqEngine(
     ) {
         dynPrefs.edit()
             .putBoolean("dynamic_vol_eq", dynEnabled)
-            .putString("sat_scores", satList.joinToString(",") { "%.2f".format(it) })
-            .putString("sat_onsets", onsetList.joinToString(",") { "%.2f".format(it) })
+            .putString("sat_scores", satList.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) })
+            .putString("sat_onsets", onsetList.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) })
             .apply()
     }
 
@@ -535,15 +537,16 @@ class CabinAutoEqEngine(
         val clamped = targetVol.coerceIn(1, maxVol)
         // 1. Direct Topway TS10 MCU hardware volume via TWUtil(0x0203, 1, clamped)
         val usedDirectTw = dspController.setHardwareVolume(clamped)
-        // 2. Also send via com.tw.service.xt AIDL if bound
-        commandRepository.setVolumeValue(clamped)
-        // 3. Fallback to Android AudioManager if not on Topway MCU
         if (!usedDirectTw) {
-            try {
-                val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
-                val amTarget = ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
-                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, amTarget, 0)
-            } catch (_: Exception) {
+            // 2. Secondary fallback via com.tw.service.xt AIDL or Android AudioManager
+            val usedAidl = commandRepository.setVolumeValue(clamped)
+            if (!usedAidl) {
+                try {
+                    val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
+                    val amTarget = ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
+                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, amTarget, 0)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -719,33 +722,38 @@ class CabinAutoEqEngine(
                         val ampRefDb = 20.0 * log10(comfortTaper)
 
                         val toneJob = launch(Dispatchers.IO) {
-                            val stereoChunk = ShortArray(2048) // 1024 stereo frames
-                            var phase = 0.0
-                            var sampleIdx = 0
-                            while (isActive && sampleIdx < chTotalSamples) {
-                                val frames = min(1024, chTotalSamples - sampleIdx)
-                                for (i in 0 until frames) {
-                                    val n = sampleIdx + i
-                                    val env = when {
-                                        n < chFadeSamples -> 0.5 * (1.0 - cos(PI * n / chFadeSamples))
-                                        n > chTotalSamples - chFadeSamples ->
-                                            0.5 * (1.0 - cos(PI * (chTotalSamples - n) / chFadeSamples))
-                                        else -> 1.0
+                            try {
+                                val stereoChunk = ShortArray(2048) // 1024 stereo frames
+                                var phase = 0.0
+                                var sampleIdx = 0
+                                while (isActive && sampleIdx < chTotalSamples) {
+                                    val frames = min(1024, chTotalSamples - sampleIdx)
+                                    for (i in 0 until frames) {
+                                        val n = sampleIdx + i
+                                        val env = when {
+                                            n < chFadeSamples -> 0.5 * (1.0 - cos(PI * n / chFadeSamples))
+                                            n > chTotalSamples - chFadeSamples ->
+                                                0.5 * (1.0 - cos(PI * (chTotalSamples - n) / chFadeSamples))
+                                            else -> 1.0
+                                        }
+                                        val t = n.toDouble() / SAMPLE_RATE.toDouble()
+                                        val instFreq = freqHz * (1.0 + 0.06 * sin(2.0 * PI * 6.0 * t))
+                                        phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
+                                        if (phase > 2.0 * PI) phase -= 2.0 * PI
+                                        val s = sin(phase) * amp * env
+                                        val lPcm = (s * ch.leftGain * Short.MAX_VALUE)
+                                            .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                        val rPcm = (s * ch.rightGain * Short.MAX_VALUE)
+                                            .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                        stereoChunk[i * 2] = lPcm
+                                        stereoChunk[i * 2 + 1] = rPcm
                                     }
-                                    val t = n.toDouble() / SAMPLE_RATE.toDouble()
-                                    val instFreq = freqHz * (1.0 + 0.06 * sin(2.0 * PI * 6.0 * t))
-                                    phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
-                                    if (phase > 2.0 * PI) phase -= 2.0 * PI
-                                    val s = sin(phase) * amp * env
-                                    val lPcm = (s * ch.leftGain * Short.MAX_VALUE)
-                                        .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                    val rPcm = (s * ch.rightGain * Short.MAX_VALUE)
-                                        .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                    stereoChunk[i * 2] = lPcm
-                                    stereoChunk[i * 2 + 1] = rPcm
+                                    val written = audioTrack.write(stereoChunk, 0, frames * 2)
+                                    if (written < 0) break
+                                    sampleIdx += frames
                                 }
-                                audioTrack.write(stereoChunk, 0, frames * 2)
-                                sampleIdx += frames
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Phase 1 toneJob interrupted", t)
                             }
                         }
 
@@ -756,7 +764,10 @@ class CabinAutoEqEngine(
                             val elapsed = System.currentTimeMillis() - bandStart
                             if (elapsed >= chBandDurationMs) break
                             val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
-                            if (read < FFT_SIZE) continue
+                            if (read < FFT_SIZE) {
+                                if (read < 0) break
+                                continue
+                            }
 
                             for (i in 0 until FFT_SIZE) {
                                 real[i] = (pcmBuf[i] / 32768.0) * hann[i]
@@ -765,8 +776,9 @@ class CabinAutoEqEngine(
                             fftRadix2(real, imag)
 
                             val fundPower = extractNarrowBandPower(real, imag, SAMPLE_RATE, freqHz)
-                            val normalizedFrameDb = 10.0 * log10(fundPower + 1e-12) - ampRefDb
-                            liveBands[b] = normalizedFrameDb.toFloat()
+                            val normalizedFrameDb = (10.0 * log10(fundPower + 1e-12) - ampRefDb)
+                                .takeIf { it.isFinite() } ?: -65.0
+                            liveBands[b] = normalizedFrameDb.toFloat().coerceIn(-75f, 10f)
                             val subProgress = (elapsed.toFloat() / chBandDurationMs.toFloat()).coerceIn(0f, 1f)
                             _state.update {
                                 it.copy(
@@ -781,9 +793,10 @@ class CabinAutoEqEngine(
                         }
                         toneJob.join()
                         if (frameCount > 0) {
-                            chMeasuredDb[cIdx][b] = sumDb / frameCount.toDouble()
+                            val avg = (sumDb / frameCount.toDouble()).takeIf { it.isFinite() } ?: -65.0
+                            chMeasuredDb[cIdx][b] = avg
                             chValid[cIdx][b] = true
-                            liveBands[b] = chMeasuredDb[cIdx][b].toFloat()
+                            liveBands[b] = avg.toFloat().coerceIn(-75f, 10f)
                         }
                         completedSteps++
                     }
@@ -840,39 +853,46 @@ class CabinAutoEqEngine(
                             )
                         }
 
+                        // Gentle ear + 12V amp safety taper (sub-bass at high steps uses 0.78x to prevent 12V brownout)
                         val comfortTaper = when {
-                            freqHz <= 125.0 -> 1.0
-                            freqHz <= 2000.0 -> 0.88
-                            else -> 0.65
+                            freqHz <= 62.0 && sIdx >= 3 -> 0.78
+                            freqHz <= 125.0 -> 0.92
+                            freqHz <= 2000.0 -> 0.85
+                            else -> 0.62
                         }
-                        val amp = (step.digitalAmp * comfortTaper).coerceAtMost(0.90)
+                        val amp = (step.digitalAmp * comfortTaper).coerceAtMost(0.75)
                         val ampRefDb = 20.0 * log10(comfortTaper)
 
                         val toneJob = launch(Dispatchers.IO) {
-                            val stereoChunk = ShortArray(2048)
-                            var phase = 0.0
-                            var sampleIdx = 0
-                            while (isActive && sampleIdx < totalSamplesPerBand) {
-                                val frames = min(1024, totalSamplesPerBand - sampleIdx)
-                                for (i in 0 until frames) {
-                                    val n = sampleIdx + i
-                                    val env = when {
-                                        n < fadeSamples -> 0.5 * (1.0 - cos(PI * n / fadeSamples))
-                                        n > totalSamplesPerBand - fadeSamples ->
-                                            0.5 * (1.0 - cos(PI * (totalSamplesPerBand - n) / fadeSamples))
-                                        else -> 1.0
+                            try {
+                                val stereoChunk = ShortArray(2048)
+                                var phase = 0.0
+                                var sampleIdx = 0
+                                while (isActive && sampleIdx < totalSamplesPerBand) {
+                                    val frames = min(1024, totalSamplesPerBand - sampleIdx)
+                                    for (i in 0 until frames) {
+                                        val n = sampleIdx + i
+                                        val env = when {
+                                            n < fadeSamples -> 0.5 * (1.0 - cos(PI * n / fadeSamples))
+                                            n > totalSamplesPerBand - fadeSamples ->
+                                                0.5 * (1.0 - cos(PI * (totalSamplesPerBand - n) / fadeSamples))
+                                            else -> 1.0
+                                        }
+                                        val t = n.toDouble() / SAMPLE_RATE.toDouble()
+                                        val instFreq = freqHz * (1.0 + 0.06 * sin(2.0 * PI * 6.0 * t))
+                                        phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
+                                        if (phase > 2.0 * PI) phase -= 2.0 * PI
+                                        val pcm = (sin(phase) * amp * env * Short.MAX_VALUE)
+                                            .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                        stereoChunk[i * 2] = pcm
+                                        stereoChunk[i * 2 + 1] = pcm
                                     }
-                                    val t = n.toDouble() / SAMPLE_RATE.toDouble()
-                                    val instFreq = freqHz * (1.0 + 0.06 * sin(2.0 * PI * 6.0 * t))
-                                    phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
-                                    if (phase > 2.0 * PI) phase -= 2.0 * PI
-                                    val pcm = (sin(phase) * amp * env * Short.MAX_VALUE)
-                                        .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                    stereoChunk[i * 2] = pcm
-                                    stereoChunk[i * 2 + 1] = pcm
+                                    val written = audioTrack.write(stereoChunk, 0, frames * 2)
+                                    if (written < 0) break
+                                    sampleIdx += frames
                                 }
-                                audioTrack.write(stereoChunk, 0, frames * 2)
-                                sampleIdx += frames
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Phase 2 toneJob interrupted", t)
                             }
                         }
 
@@ -884,7 +904,10 @@ class CabinAutoEqEngine(
                             val elapsed = System.currentTimeMillis() - bandStart
                             if (elapsed >= step.bandDurationMs) break
                             val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
-                            if (read < FFT_SIZE) continue
+                            if (read < FFT_SIZE) {
+                                if (read < 0) break
+                                continue
+                            }
 
                             for (i in 0 until FFT_SIZE) {
                                 real[i] = (pcmBuf[i] / 32768.0) * hann[i]
@@ -894,14 +917,14 @@ class CabinAutoEqEngine(
 
                             val fundPower = extractNarrowBandPower(real, imag, SAMPLE_RATE, freqHz)
                             val bandDb = 10.0 * log10(fundPower + 1e-12)
-                            val normalizedFrameDb = bandDb - ampRefDb
+                            val normalizedFrameDb = (bandDb - ampRefDb).takeIf { it.isFinite() } ?: -65.0
 
                             val harmPower = extractHarmonicPower(real, imag, SAMPLE_RATE, freqHz)
                             val thd = if (fundPower > 1e-9) {
-                                sqrt(harmPower / fundPower).coerceIn(0.0, 2.0)
+                                sqrt((harmPower / fundPower).coerceAtLeast(0.0)).coerceIn(0.0, 2.0)
                             } else 0.0
 
-                            liveBands[b] = normalizedFrameDb.toFloat()
+                            liveBands[b] = normalizedFrameDb.toFloat().coerceIn(-75f, 10f)
                             val subProgress = (elapsed.toFloat() / step.bandDurationMs.toFloat()).coerceIn(0f, 1f)
                             _state.update {
                                 it.copy(
@@ -919,29 +942,30 @@ class CabinAutoEqEngine(
 
                         toneJob.join()
                         if (frameCount > 0) {
-                            val avgDb = sumDb / frameCount.toDouble()
-                            val avgThd = sumThd / frameCount.toDouble()
+                            val avgDb = (sumDb / frameCount.toDouble()).takeIf { it.isFinite() } ?: -65.0
+                            val avgThd = (sumThd / frameCount.toDouble()).takeIf { it.isFinite() } ?: 0.0
                             stepMeasuredDb[sIdx][b] = avgDb
                             stepThdRatio[sIdx][b] = avgThd
                             stepValid[sIdx][b] = true
-                            liveBands[b] = avgDb.toFloat()
+                            liveBands[b] = avgDb.toFloat().coerceIn(-75f, 10f)
 
-                            // Check at Step 4 (82%) whether this band is already saturating heavily
+                            // Check at Step 4 (72%) whether this band is already saturating heavily
                             if (sIdx == numSteps - 2 && stepValid[sIdx - 1][b]) {
                                 val riseDb = avgDb - stepMeasuredDb[sIdx - 1][b]
                                 val heavyThd = TopwayHardwareDspController.BAND_FREQS_HZ[b] <= 6000 && avgThd > 0.28
                                 val heavyComp = riseDb < 1.2
                                 if (heavyThd || heavyComp) {
                                     bandProtectedSkip[b] = true
-                                    Log.i(TAG, "Speaker protection: skipping ${label}Hz at 95% (rise=%.1f dB, THD=%.2f)".format(riseDb, avgThd))
+                                    Log.i(TAG, "Speaker protection: skipping ${label}Hz at 85% (rise=%.1f dB, THD=%.2f)".format(riseDb, avgThd))
                                 }
                             }
                         }
                         completedSteps++
+                        delay(35L) // Brief amp capacitor recharge between bands at high volume
                     }
                 }
 
-                // Verify we captured enough valid bands at Step 2 (45% normal volume)
+                // Verify we captured enough valid bands at Step 2 (42% normal volume)
                 if (stepValid[1].count { it } < 6) {
                     _state.update {
                         it.copy(
@@ -959,7 +983,7 @@ class CabinAutoEqEngine(
                 // --- 4-Channel + 5-Step Acoustic Fusion & Saturation Analysis ---
                 val fusedBandDb = DoubleArray(10)
                 val saturationScores = FloatArray(10)
-                val saturationOnsets = FloatArray(10) { 0.88f }
+                val saturationOnsets = FloatArray(10) { 0.85f }
                 var saturatedBandCount = 0
 
                 val refStepRises = DoubleArray(numSteps - 1) { s ->
@@ -984,7 +1008,7 @@ class CabinAutoEqEngine(
                     }
                     val perChannelAvgDb = if (chW > 0.1) chSum / chW else null
 
-                    // 1b) Full-cabin linear response from Step 1 (25%) + Step 2 (45%) + Step 3 (65%)
+                    // 1b) Full-cabin linear response from Step 1 (25%) + Step 2 (42%) + Step 3 (58%)
                     val d1 = stepMeasuredDb[0][b]
                     val d2 = stepMeasuredDb[1][b]
                     val d3 = stepMeasuredDb[2][b]
@@ -1004,9 +1028,9 @@ class CabinAutoEqEngine(
                         cabinCleanDb
                     }
 
-                    // 2) Scan Steps 3, 4, 5 (65%, 82%, 95%) for compression vs median step rise AND THD growth
+                    // 2) Scan Steps 3, 4, 5 (58%, 72%, 85%) for compression vs median step rise AND THD growth
                     var maxSat = 0.0
-                    var onsetFrac = 0.90f
+                    var onsetFrac = 0.85f
                     val baseThd = stepThdRatio[1][b]
                     val freq = TopwayHardwareDspController.BAND_FREQS_HZ[b]
 
@@ -1026,14 +1050,14 @@ class CabinAutoEqEngine(
                         val compScore = ((compressionDb - 1.3) / 3.5).coerceIn(0.0, 1.0)
                         val stepSat = max(compScore, thdScore)
                         if (stepSat >= 0.35 && onsetFrac > VOLUME_STEPS[s].volumeFraction) {
-                            onsetFrac = (VOLUME_STEPS[s].volumeFraction - 0.08f).coerceIn(0.50f, 0.90f)
+                            onsetFrac = (VOLUME_STEPS[s].volumeFraction - 0.06f).coerceIn(0.50f, 0.85f)
                         }
                         if (stepSat > maxSat) maxSat = stepSat
                     }
 
                     if (bandProtectedSkip[b]) {
                         maxSat = max(maxSat, 0.85)
-                        onsetFrac = min(onsetFrac, 0.72f)
+                        onsetFrac = min(onsetFrac, 0.68f)
                     }
 
                     saturationScores[b] = maxSat.toFloat().coerceIn(0f, 1f)
@@ -1044,7 +1068,8 @@ class CabinAutoEqEngine(
                 // Normalize measured curve relative to cabin midrange mean (250 Hz .. 4 kHz)
                 val refMid = (fusedBandDb[3] + fusedBandDb[4] + fusedBandDb[5] + fusedBandDb[6] + fusedBandDb[7]) / 5.0
                 val measuredRelativeDb = List(10) { b ->
-                    ((fusedBandDb[b] - refMid).toFloat() - MIC_COMPENSATION_DB[b]).coerceIn(-12f, 12f)
+                    val rel = ((fusedBandDb[b] - refMid).toFloat() - MIC_COMPENSATION_DB[b])
+                    (if (rel.isFinite()) rel else 0f).coerceIn(-12f, 12f)
                 }
 
                 val target = _state.value.selectedTarget
@@ -1070,7 +1095,7 @@ class CabinAutoEqEngine(
                 val satNote = if (saturatedBandCount > 0) {
                     "$saturatedBandCount banda(s) protegidas"
                 } else {
-                    "Altavoces limpios hasta 95%"
+                    "Altavoces limpios hasta máximo"
                 }
                 _state.update {
                     it.copy(
@@ -1092,8 +1117,8 @@ class CabinAutoEqEngine(
                     )
                 }
                 onCompleted(baseGains, measuredRelativeDb)
-            } catch (e: Exception) {
-                Log.w(TAG, "Calibration failed", e)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Calibration failed", t)
                 _state.update {
                     it.copy(
                         isCalibrating = false,
@@ -1101,7 +1126,7 @@ class CabinAutoEqEngine(
                         activePassIndex = 0,
                         activeChannelLabel = "",
                         progress = 0f,
-                        statusMessage = "Error al calibrar: ${e.localizedMessage ?: "micrófono ocupado"}"
+                        statusMessage = "Error al calibrar: ${t.localizedMessage ?: t.javaClass.simpleName}"
                     )
                 }
             } finally {

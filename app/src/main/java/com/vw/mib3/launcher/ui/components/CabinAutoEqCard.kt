@@ -209,11 +209,12 @@ fun CabinAutoEqCard(
                     // Live stepped frequency sweep bars (active band highlighted in bright white->crimson!)
                     val barW = (w / 10f) * 0.58f
                     for (i in 0 until 10) {
-                        val db = state.liveSpectrumDb.getOrElse(i) { -65f }
+                        val rawDb = state.liveSpectrumDb.getOrElse(i) { -65f }
+                        val db = if (rawDb.isFinite()) rawDb else -65f
                         val isCurrent = i == state.activeBandIndex
                         val isDone = state.activeBandIndex >= 0 && i < state.activeBandIndex
                         val norm = if (!isCurrent && !isDone) 0.06f else ((db + 65f) / 60f).coerceIn(0.08f, 1f)
-                        val barH = h * norm
+                        val barH = (h * norm).coerceIn(2f, h)
                         val x = i * (w / 10f) + ((w / 10f) - barW) / 2f
                         val colors = when {
                             isCurrent -> listOf(VwColors.PureWhite, VwColors.GtiRed)
