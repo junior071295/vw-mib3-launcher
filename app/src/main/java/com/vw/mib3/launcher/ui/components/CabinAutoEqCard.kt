@@ -184,17 +184,22 @@ fun CabinAutoEqCard(
                 val stepX = w / 9f
 
                 if (state.isCalibrating) {
-                    // Live RTA bars during pink-noise cabin measurement
+                    // Live stepped frequency sweep bars (active band highlighted in bright white->crimson!)
                     val barW = (w / 10f) * 0.58f
                     for (i in 0 until 10) {
-                        val db = state.liveSpectrumDb.getOrElse(i) { -60f }
-                        val norm = ((db + 65f) / 55f).coerceIn(0.06f, 1f)
+                        val db = state.liveSpectrumDb.getOrElse(i) { -65f }
+                        val isCurrent = i == state.activeBandIndex
+                        val isDone = state.activeBandIndex >= 0 && i < state.activeBandIndex
+                        val norm = if (!isCurrent && !isDone) 0.06f else ((db + 65f) / 60f).coerceIn(0.08f, 1f)
                         val barH = h * norm
                         val x = i * (w / 10f) + ((w / 10f) - barW) / 2f
+                        val colors = when {
+                            isCurrent -> listOf(VwColors.PureWhite, VwColors.GtiRed)
+                            isDone -> listOf(VwColors.GtiRed, VwColors.GtiRed.copy(alpha = 0.35f))
+                            else -> listOf(Color(0xFF2B2E35), Color(0xFF191B20))
+                        }
                         drawRoundRect(
-                            brush = Brush.verticalGradient(
-                                listOf(VwColors.GtiRed, VwColors.GtiRed.copy(alpha = 0.25f))
-                            ),
+                            brush = Brush.verticalGradient(colors),
                             topLeft = Offset(x, h - barH),
                             size = Size(barW, barH),
                             cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())

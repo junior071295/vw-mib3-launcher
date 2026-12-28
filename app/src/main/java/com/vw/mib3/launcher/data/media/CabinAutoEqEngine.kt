@@ -60,10 +60,11 @@ enum class AutoEqTarget(
 data class CabinAutoEqState(
     val isEnabled: Boolean = false,
     val isCalibrating: Boolean = false,
+    val activeBandIndex: Int = -1,
     val progress: Float = 0f,
-    val statusMessage: String = "Estaciona en silencio y pulsa Calibrar para medir tu cabina",
+    val statusMessage: String = "Estaciona en silencio y pulsa Calibrar para iniciar el barrido 31 Hz → 16 kHz",
     val selectedTarget: AutoEqTarget = AutoEqTarget.VW_BALANCED,
-    val liveSpectrumDb: List<Float> = List(10) { 0f },
+    val liveSpectrumDb: List<Float> = List(10) { -60f },
     val measuredCurveDb: List<Float> = List(10) { 0f },
     val appliedGainsDb: List<Float> = List(10) { 0f },
     val hasCalibration: Boolean = false,
@@ -226,15 +227,18 @@ class CabinAutoEqEngine(
             try {
                 // Flatten DSP during sweep so we measure the raw car cabin response
                 dspController.apply10BandGains(List(10) { 0f }, false)
+                val liveBands = MutableList(10) { -65f }
                 _state.update {
                     it.copy(
                         isCalibrating = true,
+                        activeBandIndex = 0,
                         progress = 0f,
-                        statusMessage = "Reproduciendo ruido rosa y midiendo cabina con micrófono..."
+                        liveSpectrumDb = liveBands.toList(),
+                        statusMessage = "Iniciando barrido de frecuencias (31 Hz → 16 kHz)..."
                     )
                 }
 
-                // 1. Setup AudioTrack for smooth pink noise playback
+                // 1. Setup AudioTrack for smooth warble-tone sweep playback
                 val trackMinBuf = AudioTrack.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -271,83 +275,130 @@ class CabinAutoEqEngine(
                     _state.update {
                         it.copy(
                             isCalibrating = false,
+                            activeBandIndex = -1,
                             statusMessage = "No se pudo abrir el micrófono de cabina"
                         )
                     }
                     return@launch
                 }
 
-                // Start pink noise playback coroutine
-                val playbackJob = launch(Dispatchers.IO) {
-                    val chunk = ShortArray(2048)
-                    val pink = PinkNoiseGenerator()
-                    val startMs = System.currentTimeMillis()
-                    audioTrack.play()
-                    while (isActive) {
-                        val elapsed = System.currentTimeMillis() - startMs
-                        if (elapsed >= CALIBRATION_DURATION_MS) break
-                        // Smooth 400ms fade-in & fade-out so speakers never pop
-                        val env = when {
-                            elapsed < 400L -> elapsed / 400f
-                            elapsed > CALIBRATION_DURATION_MS - 400L ->
-                                ((CALIBRATION_DURATION_MS - elapsed).coerceAtLeast(0L)) / 400f
-                            else -> 1f
-                        }
-                        for (i in chunk.indices) {
-                            chunk[i] = (pink.nextSample() * 0.42f * env * Short.MAX_VALUE)
-                                .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                        }
-                        audioTrack.write(chunk, 0, chunk.size)
-                    }
-                }
-
-                // Capture & analyze FFT frames
+                audioTrack.play()
                 audioRecord.startRecording()
+
                 val pcmBuf = ShortArray(FFT_SIZE)
                 val real = DoubleArray(FFT_SIZE)
                 val imag = DoubleArray(FFT_SIZE)
                 val hann = DoubleArray(FFT_SIZE) { i ->
                     0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))
                 }
-                val bandAccumDb = DoubleArray(10)
-                var validFrames = 0
-                val startMs = System.currentTimeMillis()
+                val measuredBandDb = DoubleArray(10) { -65.0 }
+                var bandsMeasured = 0
 
-                while (isActive) {
-                    val elapsed = System.currentTimeMillis() - startMs
-                    if (elapsed >= CALIBRATION_DURATION_MS) break
-                    val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
-                    if (read < FFT_SIZE) continue
+                // Sweep all 10 EQ center frequencies sequentially with ±7% FM warble
+                // (concentrates 100% energy per band + averages out cabin standing waves!)
+                val bandDurationMs = 760L
+                val settleMs = 170L
+                val totalSamplesPerBand = ((SAMPLE_RATE * bandDurationMs) / 1000L).toInt()
+                val fadeSamples = (SAMPLE_RATE * 0.055).toInt()
 
-                    for (i in 0 until FFT_SIZE) {
-                        real[i] = (pcmBuf[i] / 32768.0) * hann[i]
-                        imag[i] = 0.0
-                    }
-                    fftRadix2(real, imag)
-
-                    val frameBandsDb = extract10OctaveBandsDb(real, imag, SAMPLE_RATE)
-                    val prog = (elapsed.toFloat() / CALIBRATION_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                for (b in 0 until 10) {
+                    if (!isActive) break
+                    val freqHz = TopwayHardwareDspController.BAND_FREQS_HZ[b].toDouble()
+                    val label = BAND_LABELS[b]
                     _state.update {
                         it.copy(
-                            progress = prog,
-                            liveSpectrumDb = frameBandsDb
+                            activeBandIndex = b,
+                            progress = b / 10f,
+                            statusMessage = "Barrido ${b + 1}/10 · Midiendo $label Hz..."
                         )
                     }
 
-                    if (elapsed >= WARMUP_MS) {
-                        for (b in 0 until 10) {
-                            bandAccumDb[b] += frameBandsDb[b]
+                    // Launch warble sine playback for THIS band
+                    val toneJob = launch(Dispatchers.IO) {
+                        val chunk = ShortArray(1024)
+                        var phase = 0.0
+                        var sampleIdx = 0
+                        // Gentle gain taper at 4k-16k so high tones are comfortable to the ears
+                        val amp = when {
+                            freqHz <= 125.0 -> 0.52
+                            freqHz <= 2000.0 -> 0.40
+                            else -> 0.28
                         }
-                        validFrames++
+                        while (isActive && sampleIdx < totalSamplesPerBand) {
+                            val count = min(chunk.size, totalSamplesPerBand - sampleIdx)
+                            for (i in 0 until count) {
+                                val n = sampleIdx + i
+                                val env = when {
+                                    n < fadeSamples -> 0.5 * (1.0 - cos(PI * n / fadeSamples))
+                                    n > totalSamplesPerBand - fadeSamples ->
+                                        0.5 * (1.0 - cos(PI * (totalSamplesPerBand - n) / fadeSamples))
+                                    else -> 1.0
+                                }
+                                val t = n.toDouble() / SAMPLE_RATE.toDouble()
+                                // ±7% FM warble at 6 Hz to average standing-wave nulls in the car cabin
+                                val instFreq = freqHz * (1.0 + 0.07 * sin(2.0 * PI * 6.0 * t))
+                                phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
+                                if (phase > 2.0 * PI) phase -= 2.0 * PI
+                                val sample = sin(phase) * amp * env
+                                chunk[i] = (sample * Short.MAX_VALUE)
+                                    .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            }
+                            audioTrack.write(chunk, 0, count)
+                            sampleIdx += count
+                        }
+                    }
+
+                    // Simultaneously capture & measure narrow-band FFT energy around `freqHz`
+                    val bandStart = System.currentTimeMillis()
+                    var sumDb = 0.0
+                    var frameCount = 0
+                    while (isActive) {
+                        val elapsed = System.currentTimeMillis() - bandStart
+                        if (elapsed >= bandDurationMs) break
+                        val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
+                        if (read < FFT_SIZE) continue
+
+                        for (i in 0 until FFT_SIZE) {
+                            real[i] = (pcmBuf[i] / 32768.0) * hann[i]
+                            imag[i] = 0.0
+                        }
+                        fftRadix2(real, imag)
+
+                        val bandDb = extractNarrowBandDb(real, imag, SAMPLE_RATE, freqHz)
+                        // Compensate for the intentional playback amp taper so measured dB is flat-referenced
+                        val ampRefDb = when {
+                            freqHz <= 125.0 -> 20.0 * log10(0.52 / 0.40)
+                            freqHz <= 2000.0 -> 0.0
+                            else -> 20.0 * log10(0.28 / 0.40)
+                        }
+                        val normalizedFrameDb = bandDb - ampRefDb
+                        liveBands[b] = normalizedFrameDb.toFloat()
+                        _state.update {
+                            it.copy(
+                                progress = (b + (elapsed.toFloat() / bandDurationMs.toFloat()).coerceIn(0f, 1f)) / 10f,
+                                liveSpectrumDb = liveBands.toList()
+                            )
+                        }
+
+                        if (elapsed >= settleMs) {
+                            sumDb += normalizedFrameDb
+                            frameCount++
+                        }
+                    }
+
+                    toneJob.join()
+                    if (frameCount > 0) {
+                        measuredBandDb[b] = sumDb / frameCount.toDouble()
+                        liveBands[b] = measuredBandDb[b].toFloat()
+                        bandsMeasured++
                     }
                 }
 
-                playbackJob.cancel()
-
-                if (validFrames < 3) {
+                if (bandsMeasured < 6) {
                     _state.update {
                         it.copy(
                             isCalibrating = false,
+                            activeBandIndex = -1,
                             progress = 0f,
                             statusMessage = "Muy poca señal del micrófono — sube un poco el volumen y reintenta"
                         )
@@ -355,11 +406,10 @@ class CabinAutoEqEngine(
                     return@launch
                 }
 
-                // Average measured curve relative to cabin midrange mean (250 Hz .. 4 kHz)
-                val avgDb = DoubleArray(10) { b -> bandAccumDb[b] / validFrames.toDouble() }
-                val refMid = (avgDb[3] + avgDb[4] + avgDb[5] + avgDb[6] + avgDb[7]) / 5.0
+                // Normalize measured curve relative to cabin midrange mean (250 Hz .. 4 kHz)
+                val refMid = (measuredBandDb[3] + measuredBandDb[4] + measuredBandDb[5] + measuredBandDb[6] + measuredBandDb[7]) / 5.0
                 val measuredRelativeDb = List(10) { b ->
-                    ((avgDb[b] - refMid).toFloat() - MIC_COMPENSATION_DB[b]).coerceIn(-12f, 12f)
+                    ((measuredBandDb[b] - refMid).toFloat() - MIC_COMPENSATION_DB[b]).coerceIn(-12f, 12f)
                 }
 
                 val target = _state.value.selectedTarget
@@ -369,12 +419,13 @@ class CabinAutoEqEngine(
                 _state.update {
                     it.copy(
                         isCalibrating = false,
+                        activeBandIndex = -1,
                         isEnabled = true,
                         progress = 1f,
                         measuredCurveDb = measuredRelativeDb,
                         appliedGainsDb = finalGains,
                         hasCalibration = true,
-                        statusMessage = "Cabina calibrada y aplicada a ${it.dspChipLabel}"
+                        statusMessage = "Barrido completado y aplicado a ${it.dspChipLabel}"
                     )
                 }
                 onCompleted(finalGains, measuredRelativeDb)
@@ -383,6 +434,7 @@ class CabinAutoEqEngine(
                 _state.update {
                     it.copy(
                         isCalibrating = false,
+                        activeBandIndex = -1,
                         progress = 0f,
                         statusMessage = "Error al calibrar: ${e.localizedMessage ?: "micrófono ocupado"}"
                     )
@@ -446,31 +498,27 @@ class CabinAutoEqEngine(
         }
     }
 
-    private fun extract10OctaveBandsDb(real: DoubleArray, imag: DoubleArray, sampleRate: Int): List<Float> {
+    /**
+     * Measures isolated narrow-band FFT energy strictly around `centerHz` (`[0.84*f, 1.16*f]`),
+     * rejecting out-of-band cabin noise for clean per-band acoustic readings.
+     */
+    private fun extractNarrowBandDb(
+        real: DoubleArray,
+        imag: DoubleArray,
+        sampleRate: Int,
+        centerHz: Double
+    ): Double {
         val n = real.size
         val binHz = sampleRate.toDouble() / n.toDouble()
         val half = n / 2
-        val result = MutableList(10) { -60f }
-        val sqrt2 = sqrt(2.0)
+        val loBin = max(1, ((centerHz * 0.84) / binHz).toInt())
+        val hiBin = min(half - 1, ((centerHz * 1.16) / binHz).toInt()).coerceAtLeast(loBin)
 
-        for (b in 0 until 10) {
-            val center = TopwayHardwareDspController.BAND_FREQS_HZ[b].toDouble()
-            val loHz = center / sqrt2
-            val hiHz = center * sqrt2
-            val loBin = max(1, (loHz / binHz).toInt())
-            val hiBin = min(half - 1, (hiHz / binHz).toInt()).coerceAtLeast(loBin)
-
-            var sumPower = 0.0
-            var count = 0
-            for (k in loBin..hiBin) {
-                sumPower += real[k] * real[k] + imag[k] * imag[k]
-                count++
-            }
-            val avgPower = (sumPower / max(1, count))
-            val db = 10.0 * log10(avgPower + 1e-12)
-            result[b] = db.toFloat()
+        var sumPower = 0.0
+        for (k in loBin..hiBin) {
+            sumPower += real[k] * real[k] + imag[k] * imag[k]
         }
-        return result
+        return 10.0 * log10(sumPower + 1e-12)
     }
 
     private fun fftRadix2(real: DoubleArray, imag: DoubleArray) {
@@ -514,30 +562,6 @@ class CabinAutoEqEngine(
                 i += len
             }
             len = len shl 1
-        }
-    }
-
-    /** Voss-McCartney 7-octave pink noise generator (1/f spectrum). */
-    private class PinkNoiseGenerator {
-        private var b0 = 0.0
-        private var b1 = 0.0
-        private var b2 = 0.0
-        private var b3 = 0.0
-        private var b4 = 0.0
-        private var b5 = 0.0
-        private var b6 = 0.0
-
-        fun nextSample(): Float {
-            val white = Random.nextDouble(-1.0, 1.0)
-            b0 = 0.99886 * b0 + white * 0.0555179
-            b1 = 0.99332 * b1 + white * 0.0750759
-            b2 = 0.96900 * b2 + white * 0.1538520
-            b3 = 0.86650 * b3 + white * 0.3104856
-            b4 = 0.55000 * b4 + white * 0.5329522
-            b5 = -0.7616 * b5 - white * 0.0168980
-            val pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362
-            b6 = white * 0.115926
-            return (pink * 0.11).toFloat().coerceIn(-1f, 1f)
         }
     }
 }
