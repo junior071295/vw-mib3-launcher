@@ -225,14 +225,14 @@ fun CabinAutoEqCard(
                         )
                     }
 
-                    // Solid crimson curve: applied 10-band EQ correction
+                    // Solid crimson curve: applied 10-band EQ correction (±10 dB full scale)
                     val eqPath = Path()
                     val fillPath = Path()
                     for (i in 0 until 10) {
                         val x = i * stepX
                         val db = (if (state.isEnabled) state.appliedGainsDb.getOrElse(i) { 0f } else 0f)
-                            .coerceIn(-6f, 6f)
-                        val y = midY - (db / 6f) * (h * 0.38f)
+                            .coerceIn(-10f, 10f)
+                        val y = midY - (db / 10f) * (h * 0.42f)
                         if (i == 0) {
                             eqPath.moveTo(x, y)
                             fillPath.moveTo(x, midY)
@@ -258,14 +258,26 @@ fun CabinAutoEqCard(
                         style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
                     )
 
-                    // Node dots
+                    // Node dots (+ amber halo on bands where speaker saturation/THD was detected)
                     for (i in 0 until 10) {
                         val x = i * stepX
                         val db = (if (state.isEnabled) state.appliedGainsDb.getOrElse(i) { 0f } else 0f)
-                            .coerceIn(-6f, 6f)
-                        val y = midY - (db / 6f) * (h * 0.38f)
+                            .coerceIn(-10f, 10f)
+                        val y = midY - (db / 10f) * (h * 0.42f)
+                        val sat = state.saturationScore.getOrElse(i) { 0f }
+                        if (state.hasCalibration && sat >= 0.35f) {
+                            drawCircle(
+                                color = Color(0xFFFFB300).copy(alpha = 0.45f),
+                                radius = 7.dp.toPx(),
+                                center = Offset(x, y)
+                            )
+                        }
                         drawCircle(
-                            color = if (state.isEnabled) VwColors.PureWhite else VwColors.TextMuted,
+                            color = when {
+                                !state.isEnabled -> VwColors.TextMuted
+                                state.hasCalibration && sat >= 0.35f -> Color(0xFFFFB300)
+                                else -> VwColors.PureWhite
+                            },
                             radius = 3.5.dp.toPx(),
                             center = Offset(x, y)
                         )
