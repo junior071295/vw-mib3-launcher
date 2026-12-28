@@ -178,9 +178,13 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             preferences.saveAutoEq(
                 enabled = enabled,
                 targetId = cabinAutoEqState.value.selectedTarget.id,
-                gainsDb = cabinAutoEqState.value.appliedGainsDb
+                gainsDb = cabinAutoEqState.value.baseGainsDb
             )
         }
+    }
+
+    fun toggleDynamicVolumeEq(enabled: Boolean) {
+        cabinAutoEqEngine.setDynamicVolumeEq(enabled)
     }
 
     fun selectAutoEqTarget(target: com.vw.mib3.launcher.data.media.AutoEqTarget) {

@@ -462,6 +462,7 @@ private fun VwMib3LauncherRoot(
                             },
                             onCancelCabinAutoEq = viewModel::cancelCabinAutoEqCalibration,
                             onToggleCabinAutoEq = viewModel::toggleCabinAutoEq,
+                            onToggleDynamicVolumeEq = viewModel::toggleDynamicVolumeEq,
                             onSelectAutoEqTarget = viewModel::selectAutoEqTarget,
                             onAdjustAutoEqBand = viewModel::adjustAutoEqBand,
                             onResetAutoEqFlat = viewModel::resetAutoEqFlat,

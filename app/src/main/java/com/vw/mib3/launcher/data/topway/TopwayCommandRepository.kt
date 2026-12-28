@@ -199,6 +199,8 @@ class TopwayCommandRepository(private val context: Context) {
     fun volumeUp(): Boolean = safeCall { commandAidl?.volumeUp() }
     fun volumeDown(): Boolean = safeCall { commandAidl?.volumeDown() }
     fun volumeMute(): Boolean = safeCall { commandAidl?.volumeMute() }
+    fun setVolumeValue(value: Int): Boolean = safeCall { commandAidl?.volumeValue(value) }
+    fun requestVolume(): Boolean = safeCall { commandAidl?.getVolume() }
 
     private fun updateDebug() {
         val s = _state.value

@@ -81,6 +81,7 @@ fun SettingsScreen(
     onStartCabinAutoEq: () -> Unit,
     onCancelCabinAutoEq: () -> Unit,
     onToggleCabinAutoEq: (Boolean) -> Unit,
+    onToggleDynamicVolumeEq: (Boolean) -> Unit,
     onSelectAutoEqTarget: (com.vw.mib3.launcher.data.media.AutoEqTarget) -> Unit,
     onAdjustAutoEqBand: (Int, Float) -> Unit,
     onResetAutoEqFlat: () -> Unit,
@@ -135,6 +136,7 @@ fun SettingsScreen(
                     onStartCalibration = onStartCabinAutoEq,
                     onCancelCalibration = onCancelCabinAutoEq,
                     onToggleEnabled = onToggleCabinAutoEq,
+                    onToggleDynamicVolumeEq = onToggleDynamicVolumeEq,
                     onSelectTarget = onSelectAutoEqTarget,
                     onAdjustBand = onAdjustAutoEqBand,
                     onResetFlat = onResetAutoEqFlat

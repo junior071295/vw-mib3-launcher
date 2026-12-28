@@ -59,6 +59,7 @@ fun CabinAutoEqCard(
     onStartCalibration: () -> Unit,
     onCancelCalibration: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
+    onToggleDynamicVolumeEq: (Boolean) -> Unit,
     onSelectTarget: (AutoEqTarget) -> Unit,
     onAdjustBand: (Int, Float) -> Unit,
     onResetFlat: () -> Unit,
@@ -83,7 +84,7 @@ fun CabinAutoEqCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header: Title + DSP chip badge + ON/OFF toggle
+        // Header: Title + DSP chip & live volume badge + ON/OFF + DINÁMICO + PLANO
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -91,7 +92,8 @@ fun CabinAutoEqCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 Icon(
                     imageVector = Icons.Default.GraphicEq,
@@ -101,21 +103,41 @@ fun CabinAutoEqCard(
                 )
                 Column {
                     Text(
-                        text = "AUTO-EC DE CABINA (MICRÓFONO)",
+                        text = "AUTO-EC DE CABINA (4CH · 5 VOL)",
                         color = VwColors.PureWhite,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.0.sp
+                        letterSpacing = 0.8.sp
                     )
+                    val volBadge = if (state.currentSystemVolume >= 0) {
+                        val pct = ((state.currentSystemVolume * 100f) / state.maxSystemVolume.coerceAtLeast(1)).toInt()
+                        " · Vol ${state.currentSystemVolume}/${state.maxSystemVolume} ($pct% · ${state.dynamicModeLabel})"
+                    } else ""
                     Text(
-                        text = state.dspChipLabel,
+                        text = state.dspChipLabel + volBadge,
                         color = VwColors.TextSecondary,
-                        fontSize = 11.sp
+                        fontSize = 10.sp
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ExpressiveVwButton(
+                    onClick = { onToggleDynamicVolumeEq(!state.isDynamicVolumeEq) },
+                    selected = state.isDynamicVolumeEq,
+                    restCornerRadius = 14.dp,
+                    pressedCornerRadius = 7.dp
+                ) {
+                    Text(
+                        text = if (state.isDynamicVolumeEq) "DINÁMICO" else "FIJO",
+                        color = if (state.isDynamicVolumeEq) VwColors.PureWhite else VwColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                    )
+                }
+
                 ExpressiveVwButton(
                     onClick = { onToggleEnabled(!state.isEnabled) },
                     selected = state.isEnabled,
@@ -126,10 +148,10 @@ fun CabinAutoEqCard(
                     Text(
                         text = if (state.isEnabled) "ACTIVO" else "APAGADO",
                         color = VwColors.PureWhite,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        letterSpacing = 0.6.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
 
@@ -140,19 +162,19 @@ fun CabinAutoEqCard(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Plano",
                             tint = VwColors.TextSecondary,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(13.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
                         Text(
                             text = "PLANO",
                             color = VwColors.TextSecondary,
-                            fontSize = 11.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }

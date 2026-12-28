@@ -156,12 +156,30 @@ class TopwayHardwareDspController(private val context: Context) {
     private var chipConfirmedFromMcu = false
     private var detectedChipCode: Int = -1
     private var rohmSampleRate = 48000
+    private var savedFader = 9   // ROHM range 0..18 (0=Full Front, 9=Center, 18=Full Rear)
+    private var savedBalance = 9 // ROHM range 0..18 (0=Full Left, 9=Center, 18=Full Right)
     private var lastWriteRc: Int? = null
     private var lastAppliedGains: List<Float> = List(10) { 0f }
     private var lastAppliedEnabled: Boolean = false
 
     private val _dspStatus = MutableStateFlow("Detectando DSP...")
     val dspStatus: StateFlow<String> = _dspStatus.asStateFlow()
+
+    fun getSavedFaderBalance(): Pair<Int, Int> = savedFader to savedBalance
+
+    /**
+     * Sets Topway ROHM BU32107 hardware Fader (`0x0101, 42`) and Balance (`0x0101, 43`).
+     * Verified from `com.tw.eq.apk` (`Lg/d/a/f;.C:(II)V` & `Lg/b/a/p;` center = 9, range = 0..18):
+     * - `fader`: `0` = Full Front, `9` = Center, `18` = Full Rear
+     * - `balance`: `0` = Full Left, `9` = Center, `18` = Full Right
+     */
+    fun setFaderBalance(fader: Int, balance: Int) {
+        if (!twUtil.isOpened) return
+        val f = fader.coerceIn(0, 18)
+        val b = balance.coerceIn(0, 18)
+        twUtil.write(MSG_EQ, 42, f)
+        twUtil.write(MSG_EQ, 43, b)
+    }
 
     private fun refreshDspStatusLabel() {
         if (!twUtil.isOpened) {
@@ -186,16 +204,25 @@ class TopwayHardwareDspController(private val context: Context) {
                 }
 
                 MSG_EQ -> {
-                    // Exact Lg/d/a/d (0e5ba4..0e5bac): byte[33] indicates ROHM DSP clock (0 = 44.1 kHz, !=0 = 48 kHz)
+                    // Exact Lg/d/a/d (0e5ba4..0e5bac): byte[33] = ROHM clock (0=44.1kHz, !=0=48kHz)
+                    // Exact Lg/d/a/f (0e5ff0..0e5ff8): byte[42] = Fader (0..18), byte[43] = Balance (0..18)
                     val payload = msg.obj as? ByteArray
-                    if (payload != null && payload.size > 33) {
-                        val newRate = if (payload[33].toInt() == 0) 44100 else 48000
-                        if (newRate != rohmSampleRate) {
-                            rohmSampleRate = newRate
-                            Log.i(TAG, "ROHM sample rate from MCU 0x0101[33]=${payload[33]} -> $rohmSampleRate Hz")
-                            refreshDspStatusLabel()
-                            if (lastAppliedEnabled && detectedChip == TopwayDspChip.ROHM_BU32107) {
-                                apply10BandGains(lastAppliedGains, true)
+                    if (payload != null) {
+                        if (payload.size > 43) {
+                            val f = payload[42].toInt() and 0xFF
+                            val b = payload[43].toInt() and 0xFF
+                            if (f in 0..18) savedFader = f
+                            if (b in 0..18) savedBalance = b
+                        }
+                        if (payload.size > 33) {
+                            val newRate = if (payload[33].toInt() == 0) 44100 else 48000
+                            if (newRate != rohmSampleRate) {
+                                rohmSampleRate = newRate
+                                Log.i(TAG, "ROHM sample rate from MCU 0x0101[33]=${payload[33]} -> $rohmSampleRate Hz")
+                                refreshDspStatusLabel()
+                                if (lastAppliedEnabled && detectedChip == TopwayDspChip.ROHM_BU32107) {
+                                    apply10BandGains(lastAppliedGains, true)
+                                }
                             }
                         }
                     }

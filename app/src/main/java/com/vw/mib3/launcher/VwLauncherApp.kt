@@ -61,7 +61,7 @@ class VwLauncherApp : Application() {
         visualizerManager = AudioVisualizerManager(this)
         spatialDspManager = SpatialDspManager()
         hardwareDspController = TopwayHardwareDspController(this)
-        cabinAutoEqEngine = CabinAutoEqEngine(this, hardwareDspController)
+        cabinAutoEqEngine = CabinAutoEqEngine(this, hardwareDspController, topwayCommandRepository)
         systemStatusRepository = SystemStatusRepository(this)
         releaseUpdater = GitHubReleaseUpdater(this)
     }

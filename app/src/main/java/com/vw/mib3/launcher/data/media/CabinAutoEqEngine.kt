@@ -2,19 +2,26 @@ package com.vw.mib3.launcher.data.media
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.vw.mib3.launcher.data.topway.TopwayCommandRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,7 +34,9 @@ import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 enum class AutoEqTarget(
     val id: String,
@@ -38,17 +47,17 @@ enum class AutoEqTarget(
     VW_BALANCED(
         id = "vw_balanced",
         label = "VW Equilibrado",
-        targetDb = listOf(1.5f, 2.0f, 1.2f, 0.3f, 0.0f, 0.0f, 0.0f, -0.3f, -0.8f, -1.5f)
+        targetDb = listOf(1.2f, 1.8f, 1.2f, 0.3f, 0.0f, 0.0f, 0.0f, -0.3f, -0.8f, -1.5f)
     ),
     GTI_BASS(
         id = "gti_bass",
         label = "GTI Bass",
-        targetDb = listOf(2.5f, 3.2f, 2.0f, 0.5f, -0.4f, 0.0f, 0.3f, 0.6f, 0.8f, 0.2f)
+        targetDb = listOf(2.2f, 3.0f, 2.0f, 0.5f, -0.4f, 0.0f, 0.3f, 0.5f, 0.8f, 0.0f)
     ),
     VOCAL_CLARITY(
         id = "vocal_clarity",
         label = "Voces Claras",
-        targetDb = listOf(0.2f, 0.8f, 0.4f, 0.0f, 0.5f, 1.4f, 1.8f, 1.2f, 0.5f, -0.2f)
+        targetDb = listOf(0.0f, 0.6f, 0.4f, 0.0f, 0.5f, 1.4f, 1.8f, 1.2f, 0.4f, -0.4f)
     );
 
     companion object {
@@ -58,91 +67,299 @@ enum class AutoEqTarget(
 
 data class CabinAutoEqState(
     val isEnabled: Boolean = false,
+    val isDynamicVolumeEq: Boolean = true,
     val isCalibrating: Boolean = false,
     val activeBandIndex: Int = -1,
-    val activePassIndex: Int = 0, // 0 = idle, 1 = Suave (-12dB), 2 = Medio (-6dB), 3 = Alto (-1dB)
-    val totalPasses: Int = 3,
+    val activePassIndex: Int = 0, // 0 = idle, 1..4 = FL/FR/RL/RR, 5..9 = 5 volume steps
+    val totalPasses: Int = 9,
+    val activeChannelLabel: String = "",
     val progress: Float = 0f,
-    val statusMessage: String = "Pon volumen medio-alto y pulsa Calibrar (barrido en 3 intensidades)",
+    val currentSystemVolume: Int = -1,
+    val maxSystemVolume: Int = 36,
+    val dynamicModeLabel: String = "Equilibrado",
+    val statusMessage: String = "Estaciona en silencio y pulsa Calibrar (4 canales + 5 volúmenes)",
     val selectedTarget: AutoEqTarget = AutoEqTarget.VW_BALANCED,
     val liveSpectrumDb: List<Float> = List(10) { -65f },
     val measuredCurveDb: List<Float> = List(10) { 0f },
     val saturationScore: List<Float> = List(10) { 0f }, // 0.0 (clean) .. 1.0 (heavy saturation/THD)
-    val appliedGainsDb: List<Float> = List(10) { 0f },
+    val saturationOnsetFrac: List<Float> = List(10) { 0.85f }, // Volume % where saturation starts
+    val baseGainsDb: List<Float> = List(10) { 0f }, // Calibrated/manual base curve @ medium volume
+    val appliedGainsDb: List<Float> = List(10) { 0f }, // Live curve currently active on hardware DSP
     val hasCalibration: Boolean = false,
     val dspChipLabel: String = "Detectando DSP..."
 )
 
 /**
- * Multi-Level Automotive Cabin Auto-EQ & Speaker Saturation Analyzer:
+ * 4-Channel + 5-Step Real-Volume Automotive Cabin Auto-EQ & Live Dynamic Volume EQ Engine:
  *
- * Performs a 3-intensity stepped warble-tone sweep (31 Hz → 16 kHz) through the car speakers:
- * - **Noise floor scan (0.6 s)**: Measures ambient cabin noise per band so noisy bands aren't over-corrected.
- * - **Pass 1 — Low (-12 dBFS)**: Pure linear-region acoustic response (zero speaker/mic clipping).
- * - **Pass 2 — Medium (-6 dBFS)**: High-SNR acoustic response + linearity check (+6 dB expected).
- * - **Pass 3 — High (-1 dBFS)**: Speaker stress test measuring BOTH:
- *     1. **Dynamic compression** (expected +5 dB rise vs measured rise), and
- *     2. **Harmonic distortion (2nd + 3rd harmonic THD)** via 4096-point Hann FFT!
- *
- * Computes a **cut-biased, headroom-safe, saturation-protected** 10-band correction curve and
- * programs the Topway TS10 hardware DSP chip directly (equalizing Radio FM/AM, Bluetooth, ZLink & Apps).
+ * 1. **Phase 1 — 4-Channel Speaker-by-Speaker Isolation (`FL → FR → RL → RR`)**:
+ *    - Isolates each door speaker via ROHM BU32107 hardware Fader/Balance (`0x0101, 42/43`) + Stereo L/R
+ *      `AudioTrack` panning to eliminate inter-speaker comb-filtering at the cabin microphone.
+ * 2. **Phase 2 — 5-Step Real System Volume Saturation Scan (`25% → 45% → 65% → 82% → 95%`)**:
+ *    - Steps real TS10 hardware volume via `TopwayCommandRepository.setVolumeValue()`, measuring
+ *      per-band compression & 2nd/3rd harmonic THD (with automatic 95% speaker protection).
+ *    - ALWAYS restores original volume and Fader/Balance in `finally {}`.
+ * 3. **Live System Volume Supervision (Dynamic EQ)**:
+ *    - Continuously monitors TS10 volume (`onSystemVolume` + `AudioManager`) and smoothly morphs the
+ *      ROHM BU32107 10-band EQ between low-volume *Loudness Suave*, mid-volume *Óptimo*, and
+ *      high/max-volume *Anti-Saturación*.
  */
 class CabinAutoEqEngine(
     private val context: Context,
-    private val dspController: TopwayHardwareDspController
+    private val dspController: TopwayHardwareDspController,
+    private val commandRepository: TopwayCommandRepository
 ) {
     companion object {
         private const val TAG = "CabinAutoEqEngine"
         private const val SAMPLE_RATE = 44100
         private const val FFT_SIZE = 4096
-        private const val MAX_CUT_DB = -6.0f
+        private const val MAX_CUT_DB = -6.5f
         private const val MAX_HEADROOM_PEAK_DB = 2.5f
+        private const val DYN_PREFS_NAME = "vw_autoeq_dynamic_v1"
 
         val BAND_LABELS = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
 
-        // Realistic automotive head-unit electret microphone roll-off compensation (dB).
-        // Prevents the engine from mistaking mic low-cut / high-cut for missing cabin bass/treble.
+        // Realistic automotive head-unit electret mic roll-off compensation (dB)
         private val MIC_COMPENSATION_DB = floatArrayOf(
             -9.5f, -5.0f, -2.0f, -0.5f, 0.0f, 0.0f, 0.0f, -0.8f, -2.5f, -6.5f
         )
 
-        // Safe per-band maximum boost ceilings (dB) to prevent door-speaker over-excursion & tweeter harshness
+        // Trust weight for mic frequency response per band:
+        // Voice electret mics are accurate in 125 Hz..4 kHz, less accurate at extreme sub-bass & 16 kHz.
+        private val MIC_TRUST_WEIGHT = floatArrayOf(
+            0.25f, 0.50f, 0.85f, 1.0f, 1.0f, 1.0f, 1.0f, 0.90f, 0.60f, 0.30f
+        )
+
+        // Safe per-band maximum boost ceilings (dB) at medium volume
         private val MAX_BOOST_PER_BAND_DB = floatArrayOf(
             1.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.0f, 1.5f
         )
 
-        private data class SweepPass(
+        // Gentle Fletcher-Munson loudness contour added progressively below 38% volume
+        private val LOW_VOL_LOUDNESS_DB = floatArrayOf(
+            1.0f, 2.0f, 1.4f, 0.4f, 0.0f, 0.0f, 0.0f, 0.4f, 1.0f, 1.2f
+        )
+
+        // Default high-volume excursion protection weights (strongest on sub-bass/mid-bass door speakers)
+        private val HIGH_VOL_EXCURSION_CUT_DB = floatArrayOf(
+            -4.5f, -3.8f, -2.2f, -1.0f, -0.5f, -0.5f, -0.8f, -1.2f, -1.5f, -1.5f
+        )
+
+        private data class SpeakerChannel(
+            val index: Int,
+            val code: String,
+            val label: String,
+            val fader: Int,    // ROHM 0=Front, 9=Center, 18=Rear
+            val balance: Int,  // ROHM 0=Left, 9=Center, 18=Right
+            val leftGain: Double,
+            val rightGain: Double
+        )
+
+        private val SPEAKER_CHANNELS = listOf(
+            SpeakerChannel(1, "FL", "Frontal Izq.", fader = 0, balance = 0, leftGain = 1.0, rightGain = 0.0),
+            SpeakerChannel(2, "FR", "Frontal Der.", fader = 0, balance = 18, leftGain = 0.0, rightGain = 1.0),
+            SpeakerChannel(3, "RL", "Trasera Izq.", fader = 18, balance = 0, leftGain = 1.0, rightGain = 0.0),
+            SpeakerChannel(4, "RR", "Trasera Der.", fader = 18, balance = 18, leftGain = 0.0, rightGain = 1.0)
+        )
+
+        private data class VolumeStep(
             val index: Int,
             val label: String,
-            val gainLinear: Double, // Relative amplitude multiplier (1.0 = -1 dBFS reference)
-            val nominalDb: Double,
+            val volumeFraction: Float, // 0.25 .. 0.95 of real system maxVolume
+            val digitalAmp: Double,    // Clean digital headroom
             val bandDurationMs: Long,
             val settleMs: Long
         )
 
-        private val SWEEP_PASSES = listOf(
-            SweepPass(1, "Nivel 1/3 · Suave (-12 dB)", 0.22, -12.0, 420L, 120L),
-            SweepPass(2, "Nivel 2/3 · Medio (-6 dB)", 0.44, -6.0, 460L, 125L),
-            SweepPass(3, "Nivel 3/3 · Alto / Saturación (-1 dB)", 0.78, -1.0, 460L, 125L)
+        private val VOLUME_STEPS = listOf(
+            VolumeStep(1, "Vol 1/5 · 25% (Suave)", 0.25f, 0.52, 300L, 90L),
+            VolumeStep(2, "Vol 2/5 · 45% (Normal)", 0.45f, 0.55, 310L, 95L),
+            VolumeStep(3, "Vol 3/5 · 65% (Medio-Alto)", 0.65f, 0.58, 310L, 95L),
+            VolumeStep(4, "Vol 4/5 · 82% (Alto)", 0.82f, 0.62, 320L, 95L),
+            VolumeStep(5, "Vol 5/5 · 95% (Máximo)", 0.95f, 0.68, 310L, 95L)
         )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val dynPrefs = context.getSharedPreferences(DYN_PREFS_NAME, Context.MODE_PRIVATE)
     private var calibrationJob: Job? = null
+    private var dynamicApplyJob: Job? = null
+    private var volumeReceiverRegistered = false
 
     private val _state = MutableStateFlow(CabinAutoEqState())
     val state: StateFlow<CabinAutoEqState> = _state.asStateFlow()
 
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            val am = audioManager ?: return
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(15)
+            onObservedSystemVolume(cur, maxV)
+        }
+    }
+
     init {
+        loadDynamicPrefs()
+        val initMax = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 36).coerceAtLeast(15)
+        val initVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (initMax / 2)
+        _state.update { it.copy(currentSystemVolume = initVol, maxSystemVolume = initMax) }
+
         scope.launch {
             dspController.dspStatus.collect { status ->
                 _state.update { it.copy(dspChipLabel = status) }
             }
         }
+        // Observe live Topway TS10 MCU volume callbacks
+        scope.launch {
+            commandRepository.state.collect { cmdState ->
+                if (cmdState.systemVolume >= 0) {
+                    val maxV = max(
+                        _state.value.maxSystemVolume,
+                        max(cmdState.systemVolume, audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 36)
+                    )
+                    onObservedSystemVolume(cmdState.systemVolume, maxV)
+                }
+            }
+        }
+        registerVolumeReceiver()
+    }
+
+    private fun registerVolumeReceiver() {
+        if (volumeReceiverRegistered) return
+        try {
+            val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(volumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(volumeReceiver, filter)
+            }
+            volumeReceiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun loadDynamicPrefs() {
+        val dynEnabled = dynPrefs.getBoolean("dynamic_vol_eq", true)
+        val satCsv = dynPrefs.getString("sat_scores", null)
+        val onsetCsv = dynPrefs.getString("sat_onsets", null)
+        val satList = satCsv?.split(",")?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 10 }
+            ?: List(10) { 0f }
+        val onsetList = onsetCsv?.split(",")?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 10 }
+            ?: List(10) { 0.85f }
+        _state.update {
+            it.copy(
+                isDynamicVolumeEq = dynEnabled,
+                saturationScore = satList,
+                saturationOnsetFrac = onsetList
+            )
+        }
+    }
+
+    private fun saveDynamicPrefs(
+        dynEnabled: Boolean = _state.value.isDynamicVolumeEq,
+        satList: List<Float> = _state.value.saturationScore,
+        onsetList: List<Float> = _state.value.saturationOnsetFrac
+    ) {
+        dynPrefs.edit()
+            .putBoolean("dynamic_vol_eq", dynEnabled)
+            .putString("sat_scores", satList.joinToString(",") { "%.2f".format(it) })
+            .putString("sat_onsets", onsetList.joinToString(",") { "%.2f".format(it) })
+            .apply()
     }
 
     fun startDsp() {
         dspController.start()
+        commandRepository.requestVolume()
+    }
+
+    private fun onObservedSystemVolume(volume: Int, maxVol: Int) {
+        val prev = _state.value
+        val changed = volume != prev.currentSystemVolume || maxVol != prev.maxSystemVolume
+        if (!changed) return
+
+        val volFrac = (volume.toFloat() / maxVol.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val modeLabel = when {
+            !prev.isDynamicVolumeEq -> "Fijo"
+            volume <= 0 -> "Silencio"
+            volFrac < 0.38f -> "Loudness Suave"
+            volFrac <= 0.65f -> "Óptimo"
+            else -> "Anti-Saturación"
+        }
+
+        if (prev.isCalibrating) {
+            _state.update {
+                it.copy(currentSystemVolume = volume, maxSystemVolume = maxVol, dynamicModeLabel = modeLabel)
+            }
+            return
+        }
+
+        val liveGains = if (prev.isDynamicVolumeEq && prev.isEnabled) {
+            computeDynamicGainsAtVolume(
+                baseGainsDb = prev.baseGainsDb,
+                saturationScore = prev.saturationScore,
+                saturationOnsetFrac = prev.saturationOnsetFrac,
+                volFrac = volFrac,
+                isMuted = volume <= 0
+            )
+        } else {
+            prev.baseGainsDb
+        }
+
+        _state.update {
+            it.copy(
+                currentSystemVolume = volume,
+                maxSystemVolume = maxVol,
+                dynamicModeLabel = modeLabel,
+                appliedGainsDb = liveGains
+            )
+        }
+
+        if (prev.isEnabled && prev.isDynamicVolumeEq) {
+            // Debounce rapid volume knob turns so we send one crisp update to ROHM DSP
+            dynamicApplyJob?.cancel()
+            dynamicApplyJob = scope.launch {
+                delay(45L)
+                val latest = _state.value
+                if (!latest.isCalibrating && latest.isEnabled) {
+                    dspController.apply10BandGains(latest.appliedGainsDb, true)
+                }
+            }
+        }
+    }
+
+    fun setDynamicVolumeEq(enabled: Boolean) {
+        saveDynamicPrefs(dynEnabled = enabled)
+        val cur = _state.value
+        val volFrac = (cur.currentSystemVolume.coerceAtLeast(0).toFloat() /
+            cur.maxSystemVolume.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val liveGains = if (enabled && cur.isEnabled) {
+            computeDynamicGainsAtVolume(
+                baseGainsDb = cur.baseGainsDb,
+                saturationScore = cur.saturationScore,
+                saturationOnsetFrac = cur.saturationOnsetFrac,
+                volFrac = volFrac,
+                isMuted = cur.currentSystemVolume <= 0
+            )
+        } else {
+            cur.baseGainsDb
+        }
+        val modeLabel = if (!enabled) "Fijo" else when {
+            volFrac < 0.38f -> "Loudness Suave"
+            volFrac <= 0.65f -> "Óptimo"
+            else -> "Anti-Saturación"
+        }
+        _state.update {
+            it.copy(
+                isDynamicVolumeEq = enabled,
+                dynamicModeLabel = modeLabel,
+                appliedGainsDb = liveGains
+            )
+        }
+        if (cur.isEnabled) {
+            dspController.apply10BandGains(liveGains, true)
+        }
     }
 
     fun hydrateFromPrefs(
@@ -152,63 +369,123 @@ class CabinAutoEqEngine(
         measuredDb: List<Float>
     ) {
         val target = AutoEqTarget.fromId(targetId)
-        val cleanGains = if (gainsDb.size == 10) gainsDb else List(10) { 0f }
+        val cleanBase = if (gainsDb.size == 10) gainsDb else List(10) { 0f }
         val cleanMeasured = if (measuredDb.size == 10) measuredDb else List(10) { 0f }
-        val hasCal = cleanGains.any { abs(it) > 0.05f } || cleanMeasured.any { abs(it) > 0.05f }
+        val hasCal = cleanBase.any { abs(it) > 0.05f } || cleanMeasured.any { abs(it) > 0.05f }
+        val cur = _state.value
+        val volFrac = (cur.currentSystemVolume.coerceAtLeast(0).toFloat() /
+            cur.maxSystemVolume.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val liveGains = if (enabled && cur.isDynamicVolumeEq) {
+            computeDynamicGainsAtVolume(
+                baseGainsDb = cleanBase,
+                saturationScore = cur.saturationScore,
+                saturationOnsetFrac = cur.saturationOnsetFrac,
+                volFrac = volFrac,
+                isMuted = cur.currentSystemVolume <= 0
+            )
+        } else {
+            cleanBase
+        }
         _state.update {
             it.copy(
                 isEnabled = enabled,
                 selectedTarget = target,
-                appliedGainsDb = cleanGains,
+                baseGainsDb = cleanBase,
+                appliedGainsDb = liveGains,
                 measuredCurveDb = cleanMeasured,
                 hasCalibration = hasCal
             )
         }
-        dspController.apply10BandGains(cleanGains, enabled)
+        dspController.apply10BandGains(liveGains, enabled)
     }
 
     fun setEnabled(enabled: Boolean) {
-        _state.update { it.copy(isEnabled = enabled) }
-        dspController.apply10BandGains(_state.value.appliedGainsDb, enabled)
+        val cur = _state.value
+        val volFrac = (cur.currentSystemVolume.coerceAtLeast(0).toFloat() /
+            cur.maxSystemVolume.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val liveGains = if (enabled && cur.isDynamicVolumeEq) {
+            computeDynamicGainsAtVolume(
+                baseGainsDb = cur.baseGainsDb,
+                saturationScore = cur.saturationScore,
+                saturationOnsetFrac = cur.saturationOnsetFrac,
+                volFrac = volFrac,
+                isMuted = cur.currentSystemVolume <= 0
+            )
+        } else {
+            cur.baseGainsDb
+        }
+        _state.update { it.copy(isEnabled = enabled, appliedGainsDb = liveGains) }
+        dspController.apply10BandGains(liveGains, enabled)
     }
 
     fun setTarget(target: AutoEqTarget, onPersist: (List<Float>) -> Unit) {
         val cur = _state.value
-        val updatedGains = if (cur.hasCalibration) {
-            computeSaturationSafeEq(cur.measuredCurveDb, cur.saturationScore, target)
+        val updatedBase = if (cur.hasCalibration) {
+            computeBaseAcousticEq(cur.measuredCurveDb, cur.saturationScore, target)
         } else {
-            cur.appliedGainsDb
+            cur.baseGainsDb
+        }
+        val volFrac = (cur.currentSystemVolume.coerceAtLeast(0).toFloat() /
+            cur.maxSystemVolume.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val liveGains = if (cur.isDynamicVolumeEq && cur.isEnabled) {
+            computeDynamicGainsAtVolume(
+                baseGainsDb = updatedBase,
+                saturationScore = cur.saturationScore,
+                saturationOnsetFrac = cur.saturationOnsetFrac,
+                volFrac = volFrac,
+                isMuted = cur.currentSystemVolume <= 0
+            )
+        } else {
+            updatedBase
         }
         _state.update {
             it.copy(
                 selectedTarget = target,
-                appliedGainsDb = updatedGains
+                baseGainsDb = updatedBase,
+                appliedGainsDb = liveGains
             )
         }
         if (cur.isEnabled) {
-            dspController.apply10BandGains(updatedGains, true)
+            dspController.apply10BandGains(liveGains, true)
         }
-        onPersist(updatedGains)
+        onPersist(updatedBase)
     }
 
     fun setBandGain(bandIndex: Int, gainDb: Float): List<Float> {
+        val cur = _state.value
         val clamped = gainDb.coerceIn(-10.0f, 10.0f)
-        val updated = _state.value.appliedGainsDb.toMutableList()
-        if (bandIndex in updated.indices) {
-            updated[bandIndex] = clamped
+        // Adjust the base curve by the delta tapped by the user so Dynamic EQ keeps working around it
+        val delta = clamped - cur.appliedGainsDb.getOrElse(bandIndex) { 0f }
+        val updatedBase = cur.baseGainsDb.toMutableList()
+        if (bandIndex in updatedBase.indices) {
+            updatedBase[bandIndex] = (updatedBase[bandIndex] + delta).coerceIn(-10.0f, 10.0f)
         }
-        _state.update { it.copy(appliedGainsDb = updated, isEnabled = true) }
-        dspController.apply10BandGains(updated, true)
-        return updated
+        val updatedApplied = cur.appliedGainsDb.toMutableList()
+        if (bandIndex in updatedApplied.indices) {
+            updatedApplied[bandIndex] = clamped
+        }
+        _state.update {
+            it.copy(
+                baseGainsDb = updatedBase,
+                appliedGainsDb = updatedApplied,
+                isEnabled = true
+            )
+        }
+        dspController.apply10BandGains(updatedApplied, true)
+        return updatedBase
     }
 
     fun resetToFlat(): List<Float> {
         val flat = List(10) { 0f }
+        val defaultOnsets = List(10) { 0.85f }
+        saveDynamicPrefs(satList = flat, onsetList = defaultOnsets)
         _state.update {
             it.copy(
+                baseGainsDb = flat,
                 appliedGainsDb = flat,
                 measuredCurveDb = flat,
                 saturationScore = flat,
+                saturationOnsetFrac = defaultOnsets,
                 hasCalibration = false,
                 isEnabled = false,
                 statusMessage = "Ecualizador restablecido a plano (0 dB)"
@@ -228,10 +505,32 @@ class CabinAutoEqEngine(
                 activeBandIndex = -1,
                 activePassIndex = 0,
                 progress = 0f,
-                statusMessage = "Calibración cancelada"
+                statusMessage = "Calibración cancelada (volumen restaurado)"
             )
         }
         dspController.apply10BandGains(cur.appliedGainsDb, cur.isEnabled)
+    }
+
+    private fun readCurrentSystemVolume(): Pair<Int, Int> {
+        val amMax = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 36).coerceAtLeast(15)
+        val cmdVol = commandRepository.state.value.systemVolume
+        val amVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (amMax / 2)
+        val curVol = if (cmdVol >= 0) cmdVol else amVol
+        val maxVol = max(amMax, curVol).coerceAtLeast(15)
+        return curVol to maxVol
+    }
+
+    private fun setSystemVolume(targetVol: Int, maxVol: Int) {
+        val clamped = targetVol.coerceIn(1, maxVol)
+        val usedCmd = commandRepository.setVolumeValue(clamped)
+        try {
+            val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
+            val amTarget = if (amMax == maxVol) clamped else ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
+            if (!usedCmd || amMax == maxVol) {
+                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, amTarget, 0)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -252,15 +551,22 @@ class CabinAutoEqEngine(
         calibrationJob = scope.launch {
             var audioTrack: AudioTrack? = null
             var audioRecord: AudioRecord? = null
+            val (originalVol, maxVol) = readCurrentSystemVolume()
+            val (origFader, origBalance) = dspController.getSavedFaderBalance()
+            var volumeModified = false
+            var faderModified = false
             try {
-                // Flatten DSP during sweep so we measure the raw car cabin response
+                // Flatten DSP during sweep so we measure true cabin acoustics + real speaker saturation
                 dspController.apply10BandGains(List(10) { 0f }, false)
                 val liveBands = MutableList(10) { -65f }
+                val totalPassesCount = SPEAKER_CHANNELS.size + VOLUME_STEPS.size
                 _state.update {
                     it.copy(
                         isCalibrating = true,
                         activeBandIndex = -1,
                         activePassIndex = 0,
+                        totalPasses = totalPassesCount,
+                        activeChannelLabel = "",
                         progress = 0f,
                         liveSpectrumDb = liveBands.toList(),
                         saturationScore = List(10) { 0f },
@@ -268,12 +574,12 @@ class CabinAutoEqEngine(
                     )
                 }
 
-                // 1. Setup AudioTrack for multi-intensity warble-tone playback
+                // Stereo AudioTrack so Phase 1 can physically isolate Left-only / Right-only per door speaker
                 val trackMinBuf = AudioTrack.getMinBufferSize(
                     SAMPLE_RATE,
-                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(4096)
+                ).coerceAtLeast(8192)
 
                 audioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
@@ -286,14 +592,13 @@ class CabinAutoEqEngine(
                         AudioFormat.Builder()
                             .setSampleRate(SAMPLE_RATE)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
                     .setBufferSizeInBytes(trackMinBuf * 2)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
-                // 2. Setup AudioRecord for cabin microphone capture
                 val recMinBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -307,6 +612,7 @@ class CabinAutoEqEngine(
                             isCalibrating = false,
                             activeBandIndex = -1,
                             activePassIndex = 0,
+                            activeChannelLabel = "",
                             statusMessage = "No se pudo abrir el micrófono de cabina"
                         )
                     }
@@ -323,12 +629,12 @@ class CabinAutoEqEngine(
                     0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))
                 }
 
-                // --- Step 0: Measure ambient noise floor (~550 ms) ---
+                // --- Step 0: Ambient noise floor (~450 ms) ---
                 val noiseFloorDb = DoubleArray(10) { -75.0 }
                 val noiseStart = System.currentTimeMillis()
                 val noiseSum = DoubleArray(10) { 0.0 }
                 var noiseFrames = 0
-                while (isActive && System.currentTimeMillis() - noiseStart < 550L) {
+                while (isActive && System.currentTimeMillis() - noiseStart < 450L) {
                     val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
                     if (read < FFT_SIZE) continue
                     for (i in 0 until FFT_SIZE) {
@@ -348,18 +654,30 @@ class CabinAutoEqEngine(
                     }
                 }
 
-                // Storage across all 3 passes: [passIndex 0..2][band 0..9]
-                val passMeasuredDb = Array(SWEEP_PASSES.size) { DoubleArray(10) { -75.0 } }
-                val passThdRatio = Array(SWEEP_PASSES.size) { DoubleArray(10) { 0.0 } }
-                val passValid = Array(SWEEP_PASSES.size) { BooleanArray(10) { false } }
-                val totalSteps = SWEEP_PASSES.size * 10
+                val totalBandSteps = totalPassesCount * 10
                 var completedSteps = 0
 
-                // --- Steps 1..3: Multi-Intensity Stepped Warble-Tone Sweep ---
-                for ((pIdx, pass) in SWEEP_PASSES.withIndex()) {
+                // =========================================================================
+                // PHASE 1: 4-Channel Individual Speaker Isolation (FL -> FR -> RL -> RR)
+                // Eliminates Left/Right & Front/Rear comb-filtering at the cabin microphone!
+                // =========================================================================
+                val chMeasuredDb = Array(SPEAKER_CHANNELS.size) { DoubleArray(10) { -75.0 } }
+                val chValid = Array(SPEAKER_CHANNELS.size) { BooleanArray(10) { false } }
+                val chCalVol = (maxVol * 0.50f).roundToInt().coerceIn(4, maxVol)
+                setSystemVolume(chCalVol, maxVol)
+                volumeModified = true
+                delay(180L)
+
+                val chBandDurationMs = 240L
+                val chSettleMs = 80L
+                val chTotalSamples = ((SAMPLE_RATE * chBandDurationMs) / 1000L).toInt()
+                val chFadeSamples = (SAMPLE_RATE * 0.03).toInt()
+
+                for ((cIdx, ch) in SPEAKER_CHANNELS.withIndex()) {
                     if (!isActive) break
-                    val totalSamplesPerBand = ((SAMPLE_RATE * pass.bandDurationMs) / 1000L).toInt()
-                    val fadeSamples = (SAMPLE_RATE * 0.045).toInt()
+                    dspController.setFaderBalance(ch.fader, ch.balance)
+                    faderModified = true
+                    delay(140L) // Let ROHM fader/balance mute ramp settle
 
                     for (b in 0 until 10) {
                         if (!isActive) break
@@ -367,29 +685,161 @@ class CabinAutoEqEngine(
                         val label = BAND_LABELS[b]
                         _state.update {
                             it.copy(
-                                activePassIndex = pass.index,
+                                activePassIndex = ch.index,
                                 activeBandIndex = b,
-                                progress = completedSteps.toFloat() / totalSteps.toFloat(),
-                                statusMessage = "${pass.label} · $label Hz (${b + 1}/10)"
+                                activeChannelLabel = ch.code,
+                                currentSystemVolume = chCalVol,
+                                maxSystemVolume = maxVol,
+                                progress = completedSteps.toFloat() / totalBandSteps.toFloat(),
+                                statusMessage = "Canal ${ch.index}/4 · ${ch.label} (${ch.code}) · $label Hz"
                             )
                         }
 
-                        // Gentle ear-comfort taper at upper treble (still compensated accurately)
                         val comfortTaper = when {
                             freqHz <= 125.0 -> 1.0
                             freqHz <= 2000.0 -> 0.88
-                            else -> 0.68
+                            else -> 0.65
                         }
-                        val amp = (pass.gainLinear * comfortTaper).coerceAtMost(0.92)
+                        val amp = (0.58 * comfortTaper).coerceAtMost(0.90)
                         val ampRefDb = 20.0 * log10(comfortTaper)
 
                         val toneJob = launch(Dispatchers.IO) {
-                            val chunk = ShortArray(1024)
+                            val stereoChunk = ShortArray(2048) // 1024 stereo frames
+                            var phase = 0.0
+                            var sampleIdx = 0
+                            while (isActive && sampleIdx < chTotalSamples) {
+                                val frames = min(1024, chTotalSamples - sampleIdx)
+                                for (i in 0 until frames) {
+                                    val n = sampleIdx + i
+                                    val env = when {
+                                        n < chFadeSamples -> 0.5 * (1.0 - cos(PI * n / chFadeSamples))
+                                        n > chTotalSamples - chFadeSamples ->
+                                            0.5 * (1.0 - cos(PI * (chTotalSamples - n) / chFadeSamples))
+                                        else -> 1.0
+                                    }
+                                    val t = n.toDouble() / SAMPLE_RATE.toDouble()
+                                    val instFreq = freqHz * (1.0 + 0.06 * sin(2.0 * PI * 6.0 * t))
+                                    phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
+                                    if (phase > 2.0 * PI) phase -= 2.0 * PI
+                                    val s = sin(phase) * amp * env
+                                    val lPcm = (s * ch.leftGain * Short.MAX_VALUE)
+                                        .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                    val rPcm = (s * ch.rightGain * Short.MAX_VALUE)
+                                        .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                    stereoChunk[i * 2] = lPcm
+                                    stereoChunk[i * 2 + 1] = rPcm
+                                }
+                                audioTrack.write(stereoChunk, 0, frames * 2)
+                                sampleIdx += frames
+                            }
+                        }
+
+                        val bandStart = System.currentTimeMillis()
+                        var sumDb = 0.0
+                        var frameCount = 0
+                        while (isActive) {
+                            val elapsed = System.currentTimeMillis() - bandStart
+                            if (elapsed >= chBandDurationMs) break
+                            val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
+                            if (read < FFT_SIZE) continue
+
+                            for (i in 0 until FFT_SIZE) {
+                                real[i] = (pcmBuf[i] / 32768.0) * hann[i]
+                                imag[i] = 0.0
+                            }
+                            fftRadix2(real, imag)
+
+                            val fundPower = extractNarrowBandPower(real, imag, SAMPLE_RATE, freqHz)
+                            val normalizedFrameDb = 10.0 * log10(fundPower + 1e-12) - ampRefDb
+                            liveBands[b] = normalizedFrameDb.toFloat()
+                            val subProgress = (elapsed.toFloat() / chBandDurationMs.toFloat()).coerceIn(0f, 1f)
+                            _state.update {
+                                it.copy(
+                                    progress = (completedSteps + subProgress) / totalBandSteps.toFloat(),
+                                    liveSpectrumDb = liveBands.toList()
+                                )
+                            }
+                            if (elapsed >= chSettleMs) {
+                                sumDb += normalizedFrameDb
+                                frameCount++
+                            }
+                        }
+                        toneJob.join()
+                        if (frameCount > 0) {
+                            chMeasuredDb[cIdx][b] = sumDb / frameCount.toDouble()
+                            chValid[cIdx][b] = true
+                            liveBands[b] = chMeasuredDb[cIdx][b].toFloat()
+                        }
+                        completedSteps++
+                    }
+                }
+
+                // Restore user's Fader & Balance before Phase 2 (5-volume full-cabin saturation scan)
+                dspController.setFaderBalance(origFader, origBalance)
+                faderModified = false
+                delay(140L)
+
+                // =========================================================================
+                // PHASE 2: 5-Step Real System Volume Saturation Scan (25% -> 45% -> 65% -> 82% -> 95%)
+                // =========================================================================
+                val numSteps = VOLUME_STEPS.size
+                val stepMeasuredDb = Array(numSteps) { DoubleArray(10) { -75.0 } }
+                val stepThdRatio = Array(numSteps) { DoubleArray(10) { 0.0 } }
+                val stepValid = Array(numSteps) { BooleanArray(10) { false } }
+                val bandProtectedSkip = BooleanArray(10) { false }
+
+                for ((sIdx, step) in VOLUME_STEPS.withIndex()) {
+                    if (!isActive) break
+                    val targetSysVol = (maxVol * step.volumeFraction).roundToInt().coerceIn(2, maxVol)
+                    setSystemVolume(targetSysVol, maxVol)
+                    volumeModified = true
+                    delay(200L) // Let MCU volume ramp settle cleanly
+
+                    val totalSamplesPerBand = ((SAMPLE_RATE * step.bandDurationMs) / 1000L).toInt()
+                    val fadeSamples = (SAMPLE_RATE * 0.035).toInt()
+
+                    for (b in 0 until 10) {
+                        if (!isActive) break
+                        val freqHz = TopwayHardwareDspController.BAND_FREQS_HZ[b].toDouble()
+                        val label = BAND_LABELS[b]
+
+                        // Speaker protection: if this band already hit heavy saturation/THD at Step 4 (82%),
+                        // skip testing it at Step 5 (95%) so we never abuse the door speakers!
+                        if (sIdx == numSteps - 1 && bandProtectedSkip[b]) {
+                            stepMeasuredDb[sIdx][b] = stepMeasuredDb[sIdx - 1][b]
+                            stepThdRatio[sIdx][b] = max(stepThdRatio[sIdx - 1][b], 0.35)
+                            stepValid[sIdx][b] = true
+                            completedSteps++
+                            continue
+                        }
+
+                        _state.update {
+                            it.copy(
+                                activePassIndex = SPEAKER_CHANNELS.size + step.index,
+                                activeBandIndex = b,
+                                activeChannelLabel = "4CH",
+                                currentSystemVolume = targetSysVol,
+                                maxSystemVolume = maxVol,
+                                progress = completedSteps.toFloat() / totalBandSteps.toFloat(),
+                                statusMessage = "${step.label} [Vol $targetSysVol/$maxVol] · $label Hz"
+                            )
+                        }
+
+                        val comfortTaper = when {
+                            freqHz <= 125.0 -> 1.0
+                            freqHz <= 2000.0 -> 0.88
+                            else -> 0.65
+                        }
+                        val amp = (step.digitalAmp * comfortTaper).coerceAtMost(0.90)
+                        val ampRefDb = 20.0 * log10(comfortTaper)
+
+                        val toneJob = launch(Dispatchers.IO) {
+                            val stereoChunk = ShortArray(2048)
                             var phase = 0.0
                             var sampleIdx = 0
                             while (isActive && sampleIdx < totalSamplesPerBand) {
-                                val count = min(chunk.size, totalSamplesPerBand - sampleIdx)
-                                for (i in 0 until count) {
+                                val frames = min(1024, totalSamplesPerBand - sampleIdx)
+                                for (i in 0 until frames) {
                                     val n = sampleIdx + i
                                     val env = when {
                                         n < fadeSamples -> 0.5 * (1.0 - cos(PI * n / fadeSamples))
@@ -398,16 +848,16 @@ class CabinAutoEqEngine(
                                         else -> 1.0
                                     }
                                     val t = n.toDouble() / SAMPLE_RATE.toDouble()
-                                    // ±6% FM warble at 6 Hz to average standing-wave nulls while keeping harmonics distinct
                                     val instFreq = freqHz * (1.0 + 0.06 * sin(2.0 * PI * 6.0 * t))
                                     phase += 2.0 * PI * instFreq / SAMPLE_RATE.toDouble()
                                     if (phase > 2.0 * PI) phase -= 2.0 * PI
-                                    val sample = sin(phase) * amp * env
-                                    chunk[i] = (sample * Short.MAX_VALUE)
+                                    val pcm = (sin(phase) * amp * env * Short.MAX_VALUE)
                                         .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                    stereoChunk[i * 2] = pcm
+                                    stereoChunk[i * 2 + 1] = pcm
                                 }
-                                audioTrack.write(chunk, 0, count)
-                                sampleIdx += count
+                                audioTrack.write(stereoChunk, 0, frames * 2)
+                                sampleIdx += frames
                             }
                         }
 
@@ -417,7 +867,7 @@ class CabinAutoEqEngine(
                         var frameCount = 0
                         while (isActive) {
                             val elapsed = System.currentTimeMillis() - bandStart
-                            if (elapsed >= pass.bandDurationMs) break
+                            if (elapsed >= step.bandDurationMs) break
                             val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
                             if (read < FFT_SIZE) continue
 
@@ -431,22 +881,21 @@ class CabinAutoEqEngine(
                             val bandDb = 10.0 * log10(fundPower + 1e-12)
                             val normalizedFrameDb = bandDb - ampRefDb
 
-                            // Measure 2nd & 3rd harmonic distortion (when inside Nyquist)
                             val harmPower = extractHarmonicPower(real, imag, SAMPLE_RATE, freqHz)
                             val thd = if (fundPower > 1e-9) {
-                                kotlin.math.sqrt(harmPower / fundPower).coerceIn(0.0, 2.0)
+                                sqrt(harmPower / fundPower).coerceIn(0.0, 2.0)
                             } else 0.0
 
                             liveBands[b] = normalizedFrameDb.toFloat()
-                            val subProgress = (elapsed.toFloat() / pass.bandDurationMs.toFloat()).coerceIn(0f, 1f)
+                            val subProgress = (elapsed.toFloat() / step.bandDurationMs.toFloat()).coerceIn(0f, 1f)
                             _state.update {
                                 it.copy(
-                                    progress = (completedSteps + subProgress) / totalSteps.toFloat(),
+                                    progress = (completedSteps + subProgress) / totalBandSteps.toFloat(),
                                     liveSpectrumDb = liveBands.toList()
                                 )
                             }
 
-                            if (elapsed >= pass.settleMs) {
+                            if (elapsed >= step.settleMs) {
                                 sumDb += normalizedFrameDb
                                 sumThd += thd
                                 frameCount++
@@ -455,80 +904,126 @@ class CabinAutoEqEngine(
 
                         toneJob.join()
                         if (frameCount > 0) {
-                            passMeasuredDb[pIdx][b] = sumDb / frameCount.toDouble()
-                            passThdRatio[pIdx][b] = sumThd / frameCount.toDouble()
-                            passValid[pIdx][b] = true
-                            liveBands[b] = passMeasuredDb[pIdx][b].toFloat()
+                            val avgDb = sumDb / frameCount.toDouble()
+                            val avgThd = sumThd / frameCount.toDouble()
+                            stepMeasuredDb[sIdx][b] = avgDb
+                            stepThdRatio[sIdx][b] = avgThd
+                            stepValid[sIdx][b] = true
+                            liveBands[b] = avgDb.toFloat()
+
+                            // Check at Step 4 (82%) whether this band is already saturating heavily
+                            if (sIdx == numSteps - 2 && stepValid[sIdx - 1][b]) {
+                                val riseDb = avgDb - stepMeasuredDb[sIdx - 1][b]
+                                val heavyThd = TopwayHardwareDspController.BAND_FREQS_HZ[b] <= 6000 && avgThd > 0.28
+                                val heavyComp = riseDb < 1.2
+                                if (heavyThd || heavyComp) {
+                                    bandProtectedSkip[b] = true
+                                    Log.i(TAG, "Speaker protection: skipping ${label}Hz at 95% (rise=%.1f dB, THD=%.2f)".format(riseDb, avgThd))
+                                }
+                            }
                         }
                         completedSteps++
                     }
                 }
 
-                // Verify we captured enough valid bands in Pass 2 (medium level)
-                val validCount = passValid[1].count { it }
-                if (validCount < 6) {
+                // Verify we captured enough valid bands at Step 2 (45% normal volume)
+                if (stepValid[1].count { it } < 6) {
                     _state.update {
                         it.copy(
                             isCalibrating = false,
                             activeBandIndex = -1,
                             activePassIndex = 0,
+                            activeChannelLabel = "",
                             progress = 0f,
-                            statusMessage = "Muy poca señal del micrófono — sube un poco el volumen y reintenta"
+                            statusMessage = "Muy poca señal del micrófono — revisa que no esté silenciado"
                         )
                     }
                     return@launch
                 }
 
-                // --- Acoustic Fusion & Speaker Saturation Analysis ---
-                // Expected dB deltas between passes:
-                // Pass 2 vs Pass 1: 20*log10(0.44/0.22) = +6.02 dB
-                // Pass 3 vs Pass 2: 20*log10(0.78/0.44) = +4.97 dB
-                val expectedDeltaLowToMid = 20.0 * log10(SWEEP_PASSES[1].gainLinear / SWEEP_PASSES[0].gainLinear)
-                val expectedDeltaMidToHigh = 20.0 * log10(SWEEP_PASSES[2].gainLinear / SWEEP_PASSES[1].gainLinear)
-
+                // --- 4-Channel + 5-Step Acoustic Fusion & Saturation Analysis ---
                 val fusedBandDb = DoubleArray(10)
                 val saturationScores = FloatArray(10)
+                val saturationOnsets = FloatArray(10) { 0.88f }
                 var saturatedBandCount = 0
 
-                for (b in 0 until 10) {
-                    val lowDb = passMeasuredDb[0][b]
-                    val midDb = passMeasuredDb[1][b]
-                    val highDb = passMeasuredDb[2][b]
+                val refStepRises = DoubleArray(numSteps - 1) { s ->
+                    val midRises = (3..7).mapNotNull { b ->
+                        if (stepValid[s][b] && stepValid[s + 1][b]) {
+                            stepMeasuredDb[s + 1][b] - stepMeasuredDb[s][b]
+                        } else null
+                    }.sorted()
+                    if (midRises.isNotEmpty()) midRises[midRises.size / 2].coerceAtLeast(1.5) else 4.0
+                }
 
-                    // 1) Acoustic level: prefer Medium pass (highest clean SNR), blended with Low pass
-                    //    (shifted up by +6 dB) whenever Low pass is > 6 dB above noise floor.
-                    val lowSnr = lowDb - noiseFloorDb[b]
-                    fusedBandDb[b] = if (passValid[0][b] && lowSnr > 6.0) {
-                        (midDb * 0.65) + ((lowDb + expectedDeltaLowToMid) * 0.35)
-                    } else {
-                        midDb
+                for (b in 0 until 10) {
+                    // 1a) Comb-filter-free average across FL/FR/RL/RR (front weighted 60%, rear 40%)
+                    val chWeights = doubleArrayOf(0.30, 0.30, 0.20, 0.20)
+                    var chSum = 0.0
+                    var chW = 0.0
+                    for (c in SPEAKER_CHANNELS.indices) {
+                        if (chValid[c][b]) {
+                            chSum += chMeasuredDb[c][b] * chWeights[c]
+                            chW += chWeights[c]
+                        }
+                    }
+                    val perChannelAvgDb = if (chW > 0.1) chSum / chW else null
+
+                    // 1b) Full-cabin linear response from Step 1 (25%) + Step 2 (45%) + Step 3 (65%)
+                    val d1 = stepMeasuredDb[0][b]
+                    val d2 = stepMeasuredDb[1][b]
+                    val d3 = stepMeasuredDb[2][b]
+                    val lowSnr = d1 - noiseFloorDb[b]
+                    val cabinCleanDb = when {
+                        stepValid[0][b] && lowSnr > 6.0 && stepValid[2][b] ->
+                            ((d1 + refStepRises[0]) * 0.25) + (d2 * 0.50) + ((d3 - refStepRises[1]) * 0.25)
+                        stepValid[2][b] ->
+                            (d2 * 0.65) + ((d3 - refStepRises[1]) * 0.35)
+                        else -> d2
                     }
 
-                    // 2) Compression check (Pass 3 vs Pass 2):
-                    //    If speaker/amp compresses at high drive, actual rise < expected +5.0 dB
-                    val actualMidToHigh = highDb - midDb
-                    val compressionDb = (expectedDeltaMidToHigh - actualMidToHigh).coerceAtLeast(0.0)
+                    // Fuse 60% per-channel (zero comb-filtering) + 40% full-cabin clean response
+                    fusedBandDb[b] = if (perChannelAvgDb != null) {
+                        perChannelAvgDb * 0.60 + cabinCleanDb * 0.40
+                    } else {
+                        cabinCleanDb
+                    }
 
-                    // 3) Harmonic distortion growth (THD at High vs Medium):
-                    //    Only valid below ~6 kHz where 2nd/3rd harmonics are well inside Nyquist
-                    val thdHigh = passThdRatio[2][b]
-                    val thdMid = passThdRatio[1][b]
-                    val thdGrowth = (thdHigh - thdMid).coerceAtLeast(0.0)
-                    val thdScore = if (TopwayHardwareDspController.BAND_FREQS_HZ[b] <= 6000) {
-                        ((thdHigh - 0.10) / 0.30).coerceIn(0.0, 1.0) * 0.6 +
-                            (thdGrowth / 0.15).coerceIn(0.0, 1.0) * 0.4
-                    } else 0.0
+                    // 2) Scan Steps 3, 4, 5 (65%, 82%, 95%) for compression vs median step rise AND THD growth
+                    var maxSat = 0.0
+                    var onsetFrac = 0.90f
+                    val baseThd = stepThdRatio[1][b]
+                    val freq = TopwayHardwareDspController.BAND_FREQS_HZ[b]
 
-                    val compScore = ((compressionDb - 1.2) / 3.5).coerceIn(0.0, 1.0)
-                    val sat = max(compScore, thdScore).toFloat().coerceIn(0f, 1f)
-                    saturationScores[b] = sat
-                    if (sat >= 0.35f) saturatedBandCount++
+                    for (s in 2 until numSteps) {
+                        if (!stepValid[s][b] || !stepValid[s - 1][b]) continue
+                        val actualRise = stepMeasuredDb[s][b] - stepMeasuredDb[s - 1][b]
+                        val expectedRise = refStepRises[s - 1]
+                        val compressionDb = (expectedRise - actualRise).coerceAtLeast(0.0)
 
-                    Log.i(
-                        TAG,
-                        "Band ${BAND_LABELS[b]} Hz: low=%.1f mid=%.1f high=%.1f dB | comp=%.1f dB | thd=%.2f->%.2f | sat=%.2f"
-                            .format(lowDb, midDb, highDb, compressionDb, thdMid, thdHigh, sat)
-                    )
+                        val thdNow = stepThdRatio[s][b]
+                        val thdGrowth = (thdNow - baseThd).coerceAtLeast(0.0)
+                        val thdScore = if (freq <= 6000) {
+                            ((thdNow - 0.12) / 0.28).coerceIn(0.0, 1.0) * 0.55 +
+                                (thdGrowth / 0.14).coerceIn(0.0, 1.0) * 0.45
+                        } else 0.0
+
+                        val compScore = ((compressionDb - 1.3) / 3.5).coerceIn(0.0, 1.0)
+                        val stepSat = max(compScore, thdScore)
+                        if (stepSat >= 0.35 && onsetFrac > VOLUME_STEPS[s].volumeFraction) {
+                            onsetFrac = (VOLUME_STEPS[s].volumeFraction - 0.08f).coerceIn(0.50f, 0.90f)
+                        }
+                        if (stepSat > maxSat) maxSat = stepSat
+                    }
+
+                    if (bandProtectedSkip[b]) {
+                        maxSat = max(maxSat, 0.85)
+                        onsetFrac = min(onsetFrac, 0.72f)
+                    }
+
+                    saturationScores[b] = maxSat.toFloat().coerceIn(0f, 1f)
+                    saturationOnsets[b] = onsetFrac
+                    if (saturationScores[b] >= 0.35f) saturatedBandCount++
                 }
 
                 // Normalize measured curve relative to cabin midrange mean (250 Hz .. 4 kHz)
@@ -539,29 +1034,49 @@ class CabinAutoEqEngine(
 
                 val target = _state.value.selectedTarget
                 val satList = saturationScores.toList()
-                val finalGains = computeSaturationSafeEq(measuredRelativeDb, satList, target)
+                val onsetList = saturationOnsets.toList()
+                saveDynamicPrefs(satList = satList, onsetList = onsetList)
 
-                dspController.apply10BandGains(finalGains, true)
-                val satNote = if (saturatedBandCount > 0) {
-                    " · $saturatedBandCount banda(s) protegidas contra saturación"
+                val baseGains = computeBaseAcousticEq(measuredRelativeDb, satList, target)
+                val restoreFrac = (originalVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                val liveGains = if (_state.value.isDynamicVolumeEq) {
+                    computeDynamicGainsAtVolume(baseGains, satList, onsetList, restoreFrac, originalVol <= 0)
                 } else {
-                    " · Altavoces limpios sin saturación"
+                    baseGains
+                }
+
+                // Restore user's original volume & Fader/Balance BEFORE applying final curve
+                dspController.setFaderBalance(origFader, origBalance)
+                faderModified = false
+                setSystemVolume(originalVol, maxVol)
+                volumeModified = false
+                dspController.apply10BandGains(liveGains, true)
+
+                val satNote = if (saturatedBandCount > 0) {
+                    "$saturatedBandCount banda(s) protegidas"
+                } else {
+                    "Altavoces limpios hasta 95%"
                 }
                 _state.update {
                     it.copy(
                         isCalibrating = false,
                         activeBandIndex = -1,
                         activePassIndex = 0,
+                        activeChannelLabel = "",
                         isEnabled = true,
+                        currentSystemVolume = originalVol,
+                        maxSystemVolume = maxVol,
                         progress = 1f,
                         measuredCurveDb = measuredRelativeDb,
                         saturationScore = satList,
-                        appliedGainsDb = finalGains,
+                        saturationOnsetFrac = onsetList,
+                        baseGainsDb = baseGains,
+                        appliedGainsDb = liveGains,
                         hasCalibration = true,
-                        statusMessage = "Calibrado en 3 intensidades$satNote"
+                        statusMessage = "Calibrado 4 canales + 5 volúmenes · $satNote"
                     )
                 }
-                onCompleted(finalGains, measuredRelativeDb)
+                onCompleted(baseGains, measuredRelativeDb)
             } catch (e: Exception) {
                 Log.w(TAG, "Calibration failed", e)
                 _state.update {
@@ -569,11 +1084,18 @@ class CabinAutoEqEngine(
                         isCalibrating = false,
                         activeBandIndex = -1,
                         activePassIndex = 0,
+                        activeChannelLabel = "",
                         progress = 0f,
                         statusMessage = "Error al calibrar: ${e.localizedMessage ?: "micrófono ocupado"}"
                     )
                 }
             } finally {
+                if (faderModified) {
+                    dspController.setFaderBalance(origFader, origBalance)
+                }
+                if (volumeModified) {
+                    setSystemVolume(originalVol, maxVol)
+                }
                 try {
                     audioTrack?.stop()
                     audioTrack?.release()
@@ -613,32 +1135,25 @@ class CabinAutoEqEngine(
     }
 
     /**
-     * Computes a **musical, cut-biased, saturation-protected** 10-band EQ curve:
-     * 1. Gentle 55% acoustic correction (eliminates harsh/hollow over-correction of narrow cabin nulls).
-     * 2. Per-band boost ceiling reduced dynamically by measured speaker saturation/THD (`saturationScore`).
-     * 3. Protective attenuation (`-0.5..-2.0 dB`) on strongly distorting bands (`sat > 0.5`).
-     * 4. 3-tap musical smoothing (`0.22, 0.56, 0.22`) so adjacent bands blend smoothly with zero phase ringing.
-     * 5. Headroom normalization so peak boost never exceeds `+2.5 dB` (zero DSP/amp clipping!).
+     * Computes the clean medium-volume base 10-band curve:
+     * - Weights mic measurements by `MIC_TRUST_WEIGHT` (full trust in 125 Hz..4 kHz, conservative at extremes).
+     * - Cut-biased (60% cut / 40% boost), smoothed (0.22, 0.56, 0.22), headroom-capped at `+2.5 dB`.
      */
-    private fun computeSaturationSafeEq(
+    private fun computeBaseAcousticEq(
         measuredDb: List<Float>,
         saturationScore: List<Float>,
         target: AutoEqTarget
     ): List<Float> {
         val raw = FloatArray(10) { i ->
-            val err = target.targetDb[i] - measuredDb[i]
+            val err = (target.targetDb[i] - measuredDb[i]) * MIC_TRUST_WEIGHT[i]
+            val targetOnly = target.targetDb[i] * (1f - MIC_TRUST_WEIGHT[i])
             val sat = saturationScore.getOrElse(i) { 0f }.coerceIn(0f, 1f)
-            // Cut-biased: 65% strength on cutting peaks, 45% strength on boosting dips
-            val strength = if (err < 0f) 0.65f else 0.45f
-            val baseGain = err * strength
-            // Reduce max allowed boost proportionally when speaker saturation/THD was detected
-            val satProtectedMaxBoost = (MAX_BOOST_PER_BAND_DB[i] * (1.0f - sat * 0.9f)).coerceAtLeast(0f)
-            // If saturation is heavy (>0.5), apply a protective cut so the speaker stays clean at high volume
-            val satProtectiveCut = if (sat > 0.5f) -((sat - 0.5f) * 3.5f) else 0f
-            (baseGain + satProtectiveCut).coerceIn(MAX_CUT_DB, satProtectedMaxBoost)
+            val strength = if (err < 0f) 0.60f else 0.40f
+            val desired = (err * strength) + targetOnly
+            val maxBoost = (MAX_BOOST_PER_BAND_DB[i] * (1.0f - sat * 0.7f)).coerceAtLeast(0f)
+            desired.coerceIn(MAX_CUT_DB, maxBoost)
         }
 
-        // 3-tap smooth musical curve (0.22, 0.56, 0.22)
         val smoothed = FloatArray(10) { i ->
             val prev = raw[max(0, i - 1)]
             val curr = raw[i]
@@ -646,13 +1161,76 @@ class CabinAutoEqEngine(
             prev * 0.22f + curr * 0.56f + next * 0.22f
         }
 
-        // Headroom protection: shift down if any band exceeds +2.5 dB so hardware DSP never clips
         val peak = smoothed.maxOrNull() ?: 0f
         val headroomShift = if (peak > MAX_HEADROOM_PEAK_DB) peak - MAX_HEADROOM_PEAK_DB else 0f
 
         return List(10) { i ->
             val finalDb = (smoothed[i] - headroomShift).coerceIn(MAX_CUT_DB, MAX_HEADROOM_PEAK_DB)
-            ((finalDb * 2f).toInt() / 2f) // 0.5 dB step
+            ((finalDb * 2f).toInt() / 2f)
+        }
+    }
+
+    /**
+     * Real-time volume-adaptive EQ morphing:
+     * - Below 38% volume: gentle Fletcher-Munson loudness warmth.
+     * - 38%..65% volume: exact calibrated base curve.
+     * - Above 65% (or above each band's measured `saturationOnsetFrac`): progressive anti-saturation
+     *   rollback & protective cut so speakers never distort even at 100% volume!
+     */
+    private fun computeDynamicGainsAtVolume(
+        baseGainsDb: List<Float>,
+        saturationScore: List<Float>,
+        saturationOnsetFrac: List<Float>,
+        volFrac: Float,
+        isMuted: Boolean
+    ): List<Float> {
+        if (isMuted) return baseGainsDb
+
+        // 1) Low-volume physiological loudness (0.0 at >=38% vol -> 1.0 at ~5% vol)
+        val lowFactor = ((0.38f - volFrac) / 0.33f).coerceIn(0f, 1f)
+
+        // 2) High-volume anti-saturation factor (per band based on its measured onset!)
+        val raw = FloatArray(10) { i ->
+            var g = baseGainsDb.getOrElse(i) { 0f }
+            val sat = saturationScore.getOrElse(i) { 0f }.coerceIn(0f, 1f)
+            val onset = saturationOnsetFrac.getOrElse(i) { 0.80f }.coerceIn(0.50f, 0.90f)
+
+            // Low-volume warmth
+            if (lowFactor > 0f) {
+                g += LOW_VOL_LOUDNESS_DB[i] * lowFactor
+            }
+
+            // High-volume excursion + measured saturation protection
+            val genericHigh = ((volFrac - 0.65f) / 0.35f).coerceIn(0f, 1f)
+            val bandSatHigh = ((volFrac - onset) / (1.0f - onset).coerceAtLeast(0.10f)).coerceIn(0f, 1f)
+
+            if (genericHigh > 0f || bandSatHigh > 0f) {
+                // Roll back any positive boost first as volume climbs toward max
+                if (g > 0f) {
+                    val rollback = max(genericHigh * 0.75f, bandSatHigh)
+                    g *= (1.0f - rollback).coerceAtLeast(0f)
+                }
+                // Apply smooth excursion protection + extra cut proportional to measured THD/compression
+                val excursionCut = HIGH_VOL_EXCURSION_CUT_DB[i] * genericHigh * (0.45f + sat * 0.55f)
+                val measuredSatCut = -3.2f * sat * bandSatHigh
+                g += excursionCut + measuredSatCut
+            }
+
+            g.coerceIn(-9.0f, 4.0f)
+        }
+
+        // Prevent DSP clipping at high volume
+        val maxAllowedPeak = if (volFrac > 0.70f) {
+            (MAX_HEADROOM_PEAK_DB * (1f - ((volFrac - 0.70f) / 0.30f))).coerceAtLeast(0f)
+        } else {
+            3.5f
+        }
+        val peak = raw.maxOrNull() ?: 0f
+        val shift = if (peak > maxAllowedPeak) peak - maxAllowedPeak else 0f
+
+        return List(10) { i ->
+            val v = (raw[i] - shift).coerceIn(-9.0f, maxAllowedPeak)
+            ((v * 2f).toInt() / 2f)
         }
     }
 
@@ -682,9 +1260,6 @@ class CabinAutoEqEngine(
         centerHz: Double
     ): Double = 10.0 * log10(extractNarrowBandPower(real, imag, sampleRate, centerHz) + 1e-12)
 
-    /**
-     * Sums 2nd (`2*f`) and 3rd (`3*f`) harmonic FFT power for THD/speaker-saturation detection.
-     */
     private fun extractHarmonicPower(
         real: DoubleArray,
         imag: DoubleArray,
