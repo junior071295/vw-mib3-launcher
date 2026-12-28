@@ -70,6 +70,7 @@ import java.util.Locale
 fun SettingsScreen(
     settings: LauncherSettings,
     telemetry: CarTelemetryState,
+    cabinAutoEqState: com.vw.mib3.launcher.data.media.CabinAutoEqState,
     artworkCacheSummary: ArtworkCacheSummary,
     updateStatus: UpdateStatus,
     canDebugSummary: String,
@@ -77,6 +78,12 @@ fun SettingsScreen(
     bridgeDebugSummary: String,
     notificationAccessGranted: Boolean,
     audioPermissionGranted: Boolean,
+    onStartCabinAutoEq: () -> Unit,
+    onCancelCabinAutoEq: () -> Unit,
+    onToggleCabinAutoEq: (Boolean) -> Unit,
+    onSelectAutoEqTarget: (com.vw.mib3.launcher.data.media.AutoEqTarget) -> Unit,
+    onAdjustAutoEqBand: (Int, Float) -> Unit,
+    onResetAutoEqFlat: () -> Unit,
     onSaveServerUrl: (String) -> Unit,
     onSaveBaseOdometer: (Double) -> Unit,
     onSaveGitHubRepo: (owner: String, repo: String) -> Unit,
@@ -110,7 +117,7 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Left Column (50%): System, OTA GitHub Releases Updater, Shortcuts, Wi-Fi Cache & Diagnostics
+        // Left Column (50%): Cabin Auto-EQ, OTA Updater, Shortcuts, Wi-Fi Cache & Diagnostics
         MibPanel(
             modifier = Modifier
                 .weight(0.50f)
@@ -123,6 +130,16 @@ fun SettingsScreen(
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                com.vw.mib3.launcher.ui.components.CabinAutoEqCard(
+                    state = cabinAutoEqState,
+                    onStartCalibration = onStartCabinAutoEq,
+                    onCancelCalibration = onCancelCabinAutoEq,
+                    onToggleEnabled = onToggleCabinAutoEq,
+                    onSelectTarget = onSelectAutoEqTarget,
+                    onAdjustBand = onAdjustAutoEqBand,
+                    onResetFlat = onResetAutoEqFlat
+                )
+
                 Text(
                     text = "CONFIGURACIÓN DEL SISTEMA",
                     color = VwColors.PureWhite,

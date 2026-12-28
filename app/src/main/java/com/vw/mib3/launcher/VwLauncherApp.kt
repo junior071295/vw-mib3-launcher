@@ -4,8 +4,10 @@ import android.app.Application
 import com.vw.mib3.launcher.data.can.TopwayCanRepository
 import com.vw.mib3.launcher.data.db.AppDatabase
 import com.vw.mib3.launcher.data.media.AudioVisualizerManager
+import com.vw.mib3.launcher.data.media.CabinAutoEqEngine
 import com.vw.mib3.launcher.data.media.MediaSessionRepository
 import com.vw.mib3.launcher.data.media.SpatialDspManager
+import com.vw.mib3.launcher.data.media.TopwayHardwareDspController
 import com.vw.mib3.launcher.data.prefs.LauncherPreferences
 import com.vw.mib3.launcher.data.radio.TopwayRadioRepository
 import com.vw.mib3.launcher.data.system.SystemStatusRepository
@@ -29,6 +31,10 @@ class VwLauncherApp : Application() {
     lateinit var visualizerManager: AudioVisualizerManager
         private set
     lateinit var spatialDspManager: SpatialDspManager
+        private set
+    lateinit var hardwareDspController: TopwayHardwareDspController
+        private set
+    lateinit var cabinAutoEqEngine: CabinAutoEqEngine
         private set
     lateinit var systemStatusRepository: SystemStatusRepository
         private set
@@ -54,6 +60,8 @@ class VwLauncherApp : Application() {
         )
         visualizerManager = AudioVisualizerManager(this)
         spatialDspManager = SpatialDspManager()
+        hardwareDspController = TopwayHardwareDspController(this)
+        cabinAutoEqEngine = CabinAutoEqEngine(this, hardwareDspController)
         systemStatusRepository = SystemStatusRepository(this)
         releaseUpdater = GitHubReleaseUpdater(this)
     }

@@ -355,6 +355,7 @@ private fun VwMib3LauncherRoot(
     val bridgeDebugSummary by viewModel.bridgeDebugSummary.collectAsStateWithLifecycle()
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
     val radioState by viewModel.radioState.collectAsStateWithLifecycle()
+    val cabinAutoEqState by viewModel.cabinAutoEqState.collectAsStateWithLifecycle()
     val audioState by viewModel.audioState.collectAsStateWithLifecycle()
     val navigation by viewModel.navigationState.collectAsStateWithLifecycle()
     val systemStatus by viewModel.systemStatus.collectAsStateWithLifecycle()
@@ -444,6 +445,7 @@ private fun VwMib3LauncherRoot(
                         DockTab.AJUSTES -> SettingsScreen(
                             settings = settings,
                             telemetry = telemetry,
+                            cabinAutoEqState = cabinAutoEqState,
                             artworkCacheSummary = artworkCacheSummary,
                             updateStatus = updateStatus,
                             canDebugSummary = canDebugSummary,
@@ -451,6 +453,18 @@ private fun VwMib3LauncherRoot(
                             bridgeDebugSummary = bridgeDebugSummary,
                             notificationAccessGranted = notificationAccessGranted,
                             audioPermissionGranted = audioPermissionGranted,
+                            onStartCabinAutoEq = {
+                                if (!audioPermissionGranted) {
+                                    onRequestAudioPermission()
+                                } else {
+                                    viewModel.startCabinAutoEqCalibration()
+                                }
+                            },
+                            onCancelCabinAutoEq = viewModel::cancelCabinAutoEqCalibration,
+                            onToggleCabinAutoEq = viewModel::toggleCabinAutoEq,
+                            onSelectAutoEqTarget = viewModel::selectAutoEqTarget,
+                            onAdjustAutoEqBand = viewModel::adjustAutoEqBand,
+                            onResetAutoEqFlat = viewModel::resetAutoEqFlat,
                             onSaveServerUrl = viewModel::updateServerBaseUrl,
                             onSaveBaseOdometer = viewModel::updateBaseOdometerKm,
                             onSaveGitHubRepo = viewModel::updateGitHubRepo,

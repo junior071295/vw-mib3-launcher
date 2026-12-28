@@ -56,6 +56,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private val radioRepository = app.radioRepository
     private val visualizerManager = app.visualizerManager
     private val spatialDspManager = app.spatialDspManager
+    private val cabinAutoEqEngine = app.cabinAutoEqEngine
     private val systemStatusRepository = app.systemStatusRepository
     private val releaseUpdater = app.releaseUpdater
     private val maintenanceDao = app.database.maintenanceRecordDao()
@@ -72,6 +73,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     val canDebugSummary: StateFlow<String> = canRepository.canDebugSummary
     val nowPlaying: StateFlow<NowPlayingState> = mediaRepository.nowPlaying
     val radioState: StateFlow<RadioState> = radioRepository.radioState
+    val cabinAutoEqState: StateFlow<com.vw.mib3.launcher.data.media.CabinAutoEqState> = cabinAutoEqEngine.state
     val mediaDebugSummary: StateFlow<String> = combine(
         mediaRepository.mediaDebugSummary,
         topwayCommandRepository.debugSummary
@@ -129,10 +131,22 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private val _serviceFeedback = MutableStateFlow<String?>(null)
     val serviceFeedback: StateFlow<String?> = _serviceFeedback.asStateFlow()
 
+    private var hasHydratedAutoEq = false
+
     init {
+        cabinAutoEqEngine.startDsp()
         viewModelScope.launch {
             preferences.settingsFlow.collect { s ->
                 spatialDspManager.setEnabled(s.spatialDspEnabled)
+                if (!hasHydratedAutoEq) {
+                    hasHydratedAutoEq = true
+                    cabinAutoEqEngine.hydrateFromPrefs(
+                        enabled = s.autoEqEnabled,
+                        targetId = s.autoEqTargetId,
+                        gainsDb = s.autoEqGainsDb,
+                        measuredDb = s.autoEqMeasuredDb
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -140,6 +154,67 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                 _activeTab.value = DockTab.INICIO
                 _isNowPlayingExpanded.value = true
             }
+        }
+    }
+
+    fun startCabinAutoEqCalibration() {
+        cabinAutoEqEngine.startCalibration { gains, measured ->
+            viewModelScope.launch {
+                preferences.saveAutoEq(
+                    enabled = true,
+                    targetId = cabinAutoEqState.value.selectedTarget.id,
+                    gainsDb = gains,
+                    measuredDb = measured
+                )
+            }
+        }
+    }
+
+    fun cancelCabinAutoEqCalibration() = cabinAutoEqEngine.cancelCalibration()
+
+    fun toggleCabinAutoEq(enabled: Boolean) {
+        cabinAutoEqEngine.setEnabled(enabled)
+        viewModelScope.launch {
+            preferences.saveAutoEq(
+                enabled = enabled,
+                targetId = cabinAutoEqState.value.selectedTarget.id,
+                gainsDb = cabinAutoEqState.value.appliedGainsDb
+            )
+        }
+    }
+
+    fun selectAutoEqTarget(target: com.vw.mib3.launcher.data.media.AutoEqTarget) {
+        cabinAutoEqEngine.setTarget(target) { gains ->
+            viewModelScope.launch {
+                preferences.saveAutoEq(
+                    enabled = cabinAutoEqState.value.isEnabled,
+                    targetId = target.id,
+                    gainsDb = gains
+                )
+            }
+        }
+    }
+
+    fun adjustAutoEqBand(bandIndex: Int, gainDb: Float) {
+        val updated = cabinAutoEqEngine.setBandGain(bandIndex, gainDb)
+        viewModelScope.launch {
+            preferences.saveAutoEq(
+                enabled = true,
+                targetId = cabinAutoEqState.value.selectedTarget.id,
+                gainsDb = updated
+            )
+        }
+    }
+
+    fun resetAutoEqFlat() {
+        val flat = cabinAutoEqEngine.resetToFlat()
+        viewModelScope.launch {
+            preferences.saveAutoEq(
+                enabled = false,
+                targetId = cabinAutoEqState.value.selectedTarget.id,
+                gainsDb = flat,
+                measuredDb = flat
+            )
         }
     }
 

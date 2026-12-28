@@ -21,6 +21,10 @@ data class LauncherSettings(
     val isSimulatorEnabled: Boolean = false,
     val invertTurnSignals: Boolean = false,
     val spatialDspEnabled: Boolean = false,
+    val autoEqEnabled: Boolean = false,
+    val autoEqTargetId: String = "vw_balanced",
+    val autoEqGainsDb: List<Float> = List(10) { 0f },
+    val autoEqMeasuredDb: List<Float> = List(10) { 0f },
     val githubOwner: String = DEFAULT_GITHUB_OWNER,
     val githubRepo: String = DEFAULT_GITHUB_REPO
 ) {
@@ -42,8 +46,18 @@ class LauncherPreferences(private val context: Context) {
         val SIMULATOR_ENABLED = booleanPreferencesKey("simulator_enabled")
         val INVERT_TURN_SIGNALS = booleanPreferencesKey("invert_turn_signals")
         val SPATIAL_DSP_ENABLED = booleanPreferencesKey("spatial_dsp_enabled")
+        val AUTO_EQ_ENABLED = booleanPreferencesKey("auto_eq_enabled")
+        val AUTO_EQ_TARGET = stringPreferencesKey("auto_eq_target")
+        val AUTO_EQ_GAINS_CSV = stringPreferencesKey("auto_eq_gains_csv")
+        val AUTO_EQ_MEASURED_CSV = stringPreferencesKey("auto_eq_measured_csv")
         val GITHUB_OWNER = stringPreferencesKey("github_owner")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
+    }
+
+    private fun parseFloatList(csv: String?): List<Float> {
+        if (csv.isNullOrBlank()) return List(10) { 0f }
+        val parts = csv.split(',').mapNotNull { it.trim().toFloatOrNull() }
+        return if (parts.size == 10) parts else List(10) { 0f }
     }
 
     val settingsFlow: Flow<LauncherSettings> = context.dataStore.data.map { prefs ->
@@ -56,6 +70,10 @@ class LauncherPreferences(private val context: Context) {
             isSimulatorEnabled = prefs[Keys.SIMULATOR_ENABLED] ?: false,
             invertTurnSignals = prefs[Keys.INVERT_TURN_SIGNALS] ?: false,
             spatialDspEnabled = prefs[Keys.SPATIAL_DSP_ENABLED] ?: false,
+            autoEqEnabled = prefs[Keys.AUTO_EQ_ENABLED] ?: false,
+            autoEqTargetId = prefs[Keys.AUTO_EQ_TARGET] ?: "vw_balanced",
+            autoEqGainsDb = parseFloatList(prefs[Keys.AUTO_EQ_GAINS_CSV]),
+            autoEqMeasuredDb = parseFloatList(prefs[Keys.AUTO_EQ_MEASURED_CSV]),
             githubOwner = prefs[Keys.GITHUB_OWNER]?.ifBlank { LauncherSettings.DEFAULT_GITHUB_OWNER }
                 ?: LauncherSettings.DEFAULT_GITHUB_OWNER,
             githubRepo = prefs[Keys.GITHUB_REPO]?.ifBlank { LauncherSettings.DEFAULT_GITHUB_REPO }
@@ -110,6 +128,22 @@ class LauncherPreferences(private val context: Context) {
 
     suspend fun setSpatialDspEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SPATIAL_DSP_ENABLED] = enabled }
+    }
+
+    suspend fun saveAutoEq(
+        enabled: Boolean,
+        targetId: String,
+        gainsDb: List<Float>,
+        measuredDb: List<Float>? = null
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTO_EQ_ENABLED] = enabled
+            prefs[Keys.AUTO_EQ_TARGET] = targetId
+            prefs[Keys.AUTO_EQ_GAINS_CSV] = gainsDb.joinToString(",") { "%.2f".format(java.util.Locale.US, it) }
+            if (measuredDb != null) {
+                prefs[Keys.AUTO_EQ_MEASURED_CSV] = measuredDb.joinToString(",") { "%.2f".format(java.util.Locale.US, it) }
+            }
+        }
     }
 
     suspend fun setGitHubRepo(owner: String, repo: String) {
