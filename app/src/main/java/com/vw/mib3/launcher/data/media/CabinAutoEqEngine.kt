@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -535,18 +536,15 @@ class CabinAutoEqEngine(
 
     private fun setSystemVolume(targetVol: Int, maxVol: Int) {
         val clamped = targetVol.coerceIn(1, maxVol)
-        // 1. Direct Topway TS10 MCU hardware volume via TWUtil(0x0203, 1, clamped)
+        // Call BOTH com.tw.service.xt AIDL (proven working on TS10!) AND direct TWUtil 0x0203
+        val usedAidl = commandRepository.setVolumeValue(clamped)
         val usedDirectTw = dspController.setHardwareVolume(clamped)
-        if (!usedDirectTw) {
-            // 2. Secondary fallback via com.tw.service.xt AIDL or Android AudioManager
-            val usedAidl = commandRepository.setVolumeValue(clamped)
-            if (!usedAidl) {
-                try {
-                    val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
-                    val amTarget = ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
-                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, amTarget, 0)
-                } catch (_: Throwable) {
-                }
+        if (!usedAidl && !usedDirectTw) {
+            try {
+                val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
+                val amTarget = ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
+                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, amTarget, 0)
+            } catch (_: Throwable) {
             }
         }
     }
@@ -647,14 +645,26 @@ class CabinAutoEqEngine(
                     0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))
                 }
 
-                // --- Step 0: Ambient noise floor (~450 ms) ---
+                // --- Step 0: Ambient noise floor (~450 ms, non-blocking!) ---
                 val noiseFloorDb = DoubleArray(10) { -75.0 }
                 val noiseStart = System.currentTimeMillis()
                 val noiseSum = DoubleArray(10) { 0.0 }
                 var noiseFrames = 0
+                var noiseFilled = 0
                 while (isActive && System.currentTimeMillis() - noiseStart < 450L) {
-                    val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
-                    if (read < FFT_SIZE) continue
+                    val read = audioRecord.read(
+                        pcmBuf,
+                        noiseFilled,
+                        FFT_SIZE - noiseFilled,
+                        AudioRecord.READ_NON_BLOCKING
+                    )
+                    if (read <= 0) {
+                        delay(12L)
+                        continue
+                    }
+                    noiseFilled += read
+                    if (noiseFilled < FFT_SIZE) continue
+                    noiseFilled = 0
                     for (i in 0 until FFT_SIZE) {
                         real[i] = (pcmBuf[i] / 32768.0) * hann[i]
                         imag[i] = 0.0
@@ -726,7 +736,8 @@ class CabinAutoEqEngine(
                                 val stereoChunk = ShortArray(2048) // 1024 stereo frames
                                 var phase = 0.0
                                 var sampleIdx = 0
-                                while (isActive && sampleIdx < chTotalSamples) {
+                                val toneDeadline = System.currentTimeMillis() + chBandDurationMs + 250L
+                                while (isActive && sampleIdx < chTotalSamples && System.currentTimeMillis() < toneDeadline) {
                                     val frames = min(1024, chTotalSamples - sampleIdx)
                                     for (i in 0 until frames) {
                                         val n = sampleIdx + i
@@ -748,8 +759,22 @@ class CabinAutoEqEngine(
                                         stereoChunk[i * 2] = lPcm
                                         stereoChunk[i * 2 + 1] = rPcm
                                     }
-                                    val written = audioTrack.write(stereoChunk, 0, frames * 2)
-                                    if (written < 0) break
+                                    var offset = 0
+                                    val totalShorts = frames * 2
+                                    while (isActive && offset < totalShorts && System.currentTimeMillis() < toneDeadline) {
+                                        val w = audioTrack.write(
+                                            stereoChunk,
+                                            offset,
+                                            totalShorts - offset,
+                                            AudioTrack.WRITE_NON_BLOCKING
+                                        )
+                                        if (w < 0) break
+                                        if (w == 0) {
+                                            delay(8L)
+                                        } else {
+                                            offset += w
+                                        }
+                                    }
                                     sampleIdx += frames
                                 }
                             } catch (t: Throwable) {
@@ -760,14 +785,24 @@ class CabinAutoEqEngine(
                         val bandStart = System.currentTimeMillis()
                         var sumDb = 0.0
                         var frameCount = 0
+                        var pcmFilled = 0
                         while (isActive) {
                             val elapsed = System.currentTimeMillis() - bandStart
                             if (elapsed >= chBandDurationMs) break
-                            val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
-                            if (read < FFT_SIZE) {
-                                if (read < 0) break
+                            val read = audioRecord.read(
+                                pcmBuf,
+                                pcmFilled,
+                                FFT_SIZE - pcmFilled,
+                                AudioRecord.READ_NON_BLOCKING
+                            )
+                            if (read < 0) break
+                            if (read == 0) {
+                                delay(10L)
                                 continue
                             }
+                            pcmFilled += read
+                            if (pcmFilled < FFT_SIZE) continue
+                            pcmFilled = 0
 
                             for (i in 0 until FFT_SIZE) {
                                 real[i] = (pcmBuf[i] / 32768.0) * hann[i]
@@ -791,7 +826,9 @@ class CabinAutoEqEngine(
                                 frameCount++
                             }
                         }
-                        toneJob.join()
+                        if (withTimeoutOrNull(chBandDurationMs + 300L) { toneJob.join() } == null) {
+                            toneJob.cancel()
+                        }
                         if (frameCount > 0) {
                             val avg = (sumDb / frameCount.toDouble()).takeIf { it.isFinite() } ?: -65.0
                             chMeasuredDb[cIdx][b] = avg
@@ -868,7 +905,8 @@ class CabinAutoEqEngine(
                                 val stereoChunk = ShortArray(2048)
                                 var phase = 0.0
                                 var sampleIdx = 0
-                                while (isActive && sampleIdx < totalSamplesPerBand) {
+                                val toneDeadline = System.currentTimeMillis() + step.bandDurationMs + 250L
+                                while (isActive && sampleIdx < totalSamplesPerBand && System.currentTimeMillis() < toneDeadline) {
                                     val frames = min(1024, totalSamplesPerBand - sampleIdx)
                                     for (i in 0 until frames) {
                                         val n = sampleIdx + i
@@ -887,8 +925,22 @@ class CabinAutoEqEngine(
                                         stereoChunk[i * 2] = pcm
                                         stereoChunk[i * 2 + 1] = pcm
                                     }
-                                    val written = audioTrack.write(stereoChunk, 0, frames * 2)
-                                    if (written < 0) break
+                                    var offset = 0
+                                    val totalShorts = frames * 2
+                                    while (isActive && offset < totalShorts && System.currentTimeMillis() < toneDeadline) {
+                                        val w = audioTrack.write(
+                                            stereoChunk,
+                                            offset,
+                                            totalShorts - offset,
+                                            AudioTrack.WRITE_NON_BLOCKING
+                                        )
+                                        if (w < 0) break
+                                        if (w == 0) {
+                                            delay(8L)
+                                        } else {
+                                            offset += w
+                                        }
+                                    }
                                     sampleIdx += frames
                                 }
                             } catch (t: Throwable) {
@@ -900,14 +952,24 @@ class CabinAutoEqEngine(
                         var sumDb = 0.0
                         var sumThd = 0.0
                         var frameCount = 0
+                        var pcmFilled = 0
                         while (isActive) {
                             val elapsed = System.currentTimeMillis() - bandStart
                             if (elapsed >= step.bandDurationMs) break
-                            val read = audioRecord.read(pcmBuf, 0, FFT_SIZE)
-                            if (read < FFT_SIZE) {
-                                if (read < 0) break
+                            val read = audioRecord.read(
+                                pcmBuf,
+                                pcmFilled,
+                                FFT_SIZE - pcmFilled,
+                                AudioRecord.READ_NON_BLOCKING
+                            )
+                            if (read < 0) break
+                            if (read == 0) {
+                                delay(10L)
                                 continue
                             }
+                            pcmFilled += read
+                            if (pcmFilled < FFT_SIZE) continue
+                            pcmFilled = 0
 
                             for (i in 0 until FFT_SIZE) {
                                 real[i] = (pcmBuf[i] / 32768.0) * hann[i]
@@ -940,7 +1002,9 @@ class CabinAutoEqEngine(
                             }
                         }
 
-                        toneJob.join()
+                        if (withTimeoutOrNull(step.bandDurationMs + 300L) { toneJob.join() } == null) {
+                            toneJob.cancel()
+                        }
                         if (frameCount > 0) {
                             val avgDb = (sumDb / frameCount.toDouble()).takeIf { it.isFinite() } ?: -65.0
                             val avgThd = (sumThd / frameCount.toDouble()).takeIf { it.isFinite() } ?: 0.0
@@ -965,8 +1029,11 @@ class CabinAutoEqEngine(
                     }
                 }
 
-                // Verify we captured enough valid bands at Step 2 (42% normal volume)
-                if (stepValid[1].count { it } < 6) {
+                // Verify we captured enough valid bands across ANY step or channel
+                val anyValidBands = (0 until 10).count { b ->
+                    stepValid.any { it[b] } || chValid.any { it[b] }
+                }
+                if (anyValidBands < 4) {
                     _state.update {
                         it.copy(
                             isCalibrating = false,
