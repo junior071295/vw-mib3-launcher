@@ -44,6 +44,7 @@ class TopwayHardwareDspController(private val context: Context) {
         private const val MSG_EQ = 0x0101
         private const val MSG_MCU_VER = 0x010a
         private const val MSG_MCU_READY = 0x0112
+        private const val MSG_VOLUME = 0x0203
         private const val MSG_DSP_QUERY = 0xfff1
 
         val BAND_FREQS_HZ = intArrayOf(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
@@ -51,9 +52,9 @@ class TopwayHardwareDspController(private val context: Context) {
         // Unused ROHM bands 11..16 flattened to 0 dB so factory presets never interfere
         private val ROHM_EXTRA_BAND_FREQS_HZ = intArrayOf(63, 160, 400, 1250, 3150, 10000)
 
-        // Exact channel table from com.tw.eq.a.g.open() (0b9080: 0x0101, 0x010a, 0x0112...)
+        // Exact channel table from com.tw.eq.a.g.open() + 0x0203 direct MCU volume channel
         private val EQ_CHANNELS = shortArrayOf(
-            0x0101, 0x010a, 0x0112, 0x0201, 0x9e00.toShort()
+            0x0101, 0x010a, 0x0112, 0x0201, 0x0203, 0x9e00.toShort()
         )
 
         /**
@@ -165,7 +166,29 @@ class TopwayHardwareDspController(private val context: Context) {
     private val _dspStatus = MutableStateFlow("Detectando DSP...")
     val dspStatus: StateFlow<String> = _dspStatus.asStateFlow()
 
+    private val _systemVolume = MutableStateFlow(-1)
+    val systemVolume: StateFlow<Int> = _systemVolume.asStateFlow()
+
     fun getSavedFaderBalance(): Pair<Int, Int> = savedFader to savedBalance
+
+    /**
+     * Direct Topway TS10 hardware volume write verified from `com.tw.service.xt.CommandService`:
+     * `TWUtil.write(0x0203, 1, value)` (range 0..30 on TS10; `0x0203, 0xFF, 0` queries current volume).
+     */
+    fun setHardwareVolume(value: Int): Boolean {
+        if (!twUtil.isOpened) return false
+        val v = value.coerceIn(0, 36)
+        val rc = twUtil.write(MSG_VOLUME, 1, v)
+        if (rc == 0) {
+            _systemVolume.value = v
+        }
+        return rc == 0
+    }
+
+    fun queryHardwareVolume() {
+        if (!twUtil.isOpened) return
+        twUtil.write(MSG_VOLUME, 0xFF, 0)
+    }
 
     /**
      * Sets Topway ROHM BU32107 hardware Fader (`0x0101, 42`) and Balance (`0x0101, 43`).
@@ -200,6 +223,17 @@ class TopwayHardwareDspController(private val context: Context) {
                     if (twUtil.isOpened) {
                         twUtil.write(MSG_MCU_VER, 0xFF)
                         twUtil.write(MSG_EQ, 0xFF)
+                        twUtil.write(MSG_VOLUME, 0xFF, 0)
+                    }
+                }
+
+                MSG_VOLUME -> {
+                    // Exact CommandService.sendTWCommandCallBack (003ec6..003ed0):
+                    // bit 31 = mute flag, bits 0..30 = real MCU hardware volume (0..30/36)
+                    val muted = (msg.arg1 and Int.MIN_VALUE) != 0
+                    val vol = if (muted) 0 else (msg.arg1 and 0x7FFFFFFF)
+                    if (vol in 0..40) {
+                        _systemVolume.value = vol
                     }
                 }
 
@@ -275,10 +309,11 @@ class TopwayHardwareDspController(private val context: Context) {
                 3 -> TopwayDspChip.PT2313
                 else -> TopwayDspChip.ROHM_BU32107
             }
-            // Exact EQChoiceActivity startup query: 0xfff1 + 0x010a 0xFF + 0x0101 0xFF
+            // Exact EQChoiceActivity startup query: 0xfff1 + 0x010a 0xFF + 0x0101 0xFF + 0x0203 0xFF
             twUtil.write(MSG_DSP_QUERY)
             twUtil.write(MSG_MCU_VER, 0xFF)
             twUtil.write(MSG_EQ, 0xFF)
+            twUtil.write(MSG_VOLUME, 0xFF, 0)
             refreshDspStatusLabel()
             Log.i(TAG, "Connected to Topway Hardware DSP: ${detectedChip.displayName} (EQ_SETTINGS=$eqSettingCode)")
         } else {

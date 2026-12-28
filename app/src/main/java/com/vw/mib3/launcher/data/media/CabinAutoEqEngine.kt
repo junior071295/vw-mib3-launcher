@@ -201,8 +201,8 @@ class CabinAutoEqEngine(
 
     init {
         loadDynamicPrefs()
-        val initMax = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 36).coerceAtLeast(15)
-        val initVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (initMax / 2)
+        val initMax = 30
+        val initVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 15
         _state.update { it.copy(currentSystemVolume = initVol, maxSystemVolume = initMax) }
 
         scope.launch {
@@ -210,14 +210,20 @@ class CabinAutoEqEngine(
                 _state.update { it.copy(dspChipLabel = status) }
             }
         }
-        // Observe live Topway TS10 MCU volume callbacks
+        // Observe DIRECT Topway TS10 MCU hardware volume (TWUtil 0x0203)
+        scope.launch {
+            dspController.systemVolume.collect { vol ->
+                if (vol >= 0) {
+                    val maxV = max(_state.value.maxSystemVolume, max(30, vol))
+                    onObservedSystemVolume(vol, maxV)
+                }
+            }
+        }
+        // Secondary observer via com.tw.service.xt AIDL
         scope.launch {
             commandRepository.state.collect { cmdState ->
                 if (cmdState.systemVolume >= 0) {
-                    val maxV = max(
-                        _state.value.maxSystemVolume,
-                        max(cmdState.systemVolume, audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 36)
-                    )
+                    val maxV = max(_state.value.maxSystemVolume, max(30, cmdState.systemVolume))
                     onObservedSystemVolume(cmdState.systemVolume, maxV)
                 }
             }
@@ -512,24 +518,33 @@ class CabinAutoEqEngine(
     }
 
     private fun readCurrentSystemVolume(): Pair<Int, Int> {
-        val amMax = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 36).coerceAtLeast(15)
+        val mcuVol = dspController.systemVolume.value
         val cmdVol = commandRepository.state.value.systemVolume
-        val amVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (amMax / 2)
-        val curVol = if (cmdVol >= 0) cmdVol else amVol
-        val maxVol = max(amMax, curVol).coerceAtLeast(15)
+        val amMax = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 30).coerceAtLeast(15)
+        val amVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 15
+        val curVol = when {
+            mcuVol >= 0 -> mcuVol
+            cmdVol >= 0 -> cmdVol
+            else -> amVol
+        }
+        val maxVol = max(30, max(curVol, if (mcuVol >= 0 || cmdVol >= 0) 30 else amMax))
         return curVol to maxVol
     }
 
     private fun setSystemVolume(targetVol: Int, maxVol: Int) {
         val clamped = targetVol.coerceIn(1, maxVol)
-        val usedCmd = commandRepository.setVolumeValue(clamped)
-        try {
-            val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
-            val amTarget = if (amMax == maxVol) clamped else ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
-            if (!usedCmd || amMax == maxVol) {
+        // 1. Direct Topway TS10 MCU hardware volume via TWUtil(0x0203, 1, clamped)
+        val usedDirectTw = dspController.setHardwareVolume(clamped)
+        // 2. Also send via com.tw.service.xt AIDL if bound
+        commandRepository.setVolumeValue(clamped)
+        // 3. Fallback to Android AudioManager if not on Topway MCU
+        if (!usedDirectTw) {
+            try {
+                val amMax = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: maxVol
+                val amTarget = ((clamped.toFloat() / maxVol) * amMax).roundToInt().coerceIn(1, amMax)
                 audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, amTarget, 0)
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
     }
 
