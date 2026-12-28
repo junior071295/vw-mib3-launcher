@@ -359,9 +359,8 @@ class MediaSessionRepository(
                     attachAndSyncController(matchingController)
                     return@Runnable
                 }
-                // App process not alive yet (e.g. right after reboot): wake its MediaButtonReceiver directly!
-                sendTargetedMediaPlayToPackage(preferredPkg)
-                mainHandler.postDelayed({ refreshActiveSessions() }, 900L)
+                // App process not alive yet (e.g. right after reboot): wake & resume with 3-stage fallback!
+                wakeAndPlayPackage(preferredPkg, allowBriefLaunchFallback = true)
                 return@Runnable
             }
 
@@ -381,6 +380,84 @@ class MediaSessionRepository(
         } else {
             mainHandler.post(action)
         }
+    }
+
+    /**
+     * 3-stage cold-boot playback resume for Android streaming apps (Spotify, YT Music, Metrolist, etc.):
+     * 1. Silent wake: targeted `ACTION_MEDIA_BUTTON` (`KEYCODE_MEDIA_PLAY`) to the app's MediaButtonReceiver.
+     * 2. Session check (+900 ms): if its `MediaController` appeared, call `transportControls.play()`.
+     * 3. Guaranteed cold-boot fallback (+1,800 ms): if the app's process was completely dead after reboot
+     *    and ignored the broadcast, launch it briefly so Android initializes its MediaSession, send Play,
+     *    and automatically return to VW MIB3 Launcher!
+     */
+    private fun wakeAndPlayPackage(packageName: String, allowBriefLaunchFallback: Boolean) {
+        sendTargetedMediaPlayToPackage(packageName)
+
+        // Stage 2: Check if the app's MediaSession woke up silently
+        mainHandler.postDelayed({
+            refreshActiveSessions()
+            val ctrl = latestControllers.firstOrNull { it.packageName == packageName }
+                ?: activeController?.takeIf { it.packageName == packageName }
+            if (ctrl != null) {
+                if (!isControllerPlaying(ctrl)) {
+                    ctrl.transportControls.play()
+                }
+                attachAndSyncController(ctrl)
+                return@postDelayed
+            }
+
+            // Stage 3: Process is still dead after cold boot -> brief launch + Play + return to Launcher
+            if (!allowBriefLaunchFallback || _nowPlaying.value.isPlaying) return@postDelayed
+            try {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(
+                        android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                            android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION
+                    )
+                    context.startActivity(launchIntent)
+                    Log.i(TAG, "Cold-boot waking $packageName briefly to start playback")
+
+                    // Wait for player Activity/Service to register its MediaSession, then hit Play
+                    mainHandler.postDelayed({
+                        refreshActiveSessions()
+                        val wokenCtrl = latestControllers.firstOrNull { it.packageName == packageName }
+                            ?: activeController?.takeIf { it.packageName == packageName }
+                        if (wokenCtrl != null) {
+                            if (!isControllerPlaying(wokenCtrl)) {
+                                wokenCtrl.transportControls.play()
+                            }
+                            attachAndSyncController(wokenCtrl)
+                        } else {
+                            sendTargetedMediaPlayToPackage(packageName)
+                            dispatchUniversalMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+                        }
+
+                        // Second safety Play nudge + bring VW MIB3 Launcher back to the foreground
+                        mainHandler.postDelayed({
+                            refreshActiveSessions()
+                            val c2 = latestControllers.firstOrNull { it.packageName == packageName }
+                            if (c2 != null && !isControllerPlaying(c2)) {
+                                c2.transportControls.play()
+                            }
+                            val homeIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                                addFlags(
+                                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                        android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                        android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION
+                                )
+                            }
+                            if (homeIntent != null) {
+                                runCatching { context.startActivity(homeIntent) }
+                            }
+                        }, 650L)
+                    }, 1_400L)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Cold-boot launch fallback failed for $packageName", e)
+            }
+        }, 950L)
     }
 
     private fun sendTargetedMediaPlayToPackage(packageName: String) {
@@ -504,9 +581,11 @@ class MediaSessionRepository(
             return
         }
         val stickyPkg = lastActiveLocalPackage
+            ?: lastMediaPrefs.getString("last_pkg", "")?.trim()?.takeIf {
+                it.isNotBlank() && it != "com.tw.bt" && !isProjectionPackage(it)
+            }
         if (!stickyPkg.isNullOrBlank()) {
-            sendTargetedMediaPlayToPackage(stickyPkg)
-            mainHandler.postDelayed({ refreshActiveSessions() }, 800L)
+            wakeAndPlayPackage(stickyPkg, allowBriefLaunchFallback = true)
             return
         }
         val pi = latestNotificationMedia?.playPauseIntent
