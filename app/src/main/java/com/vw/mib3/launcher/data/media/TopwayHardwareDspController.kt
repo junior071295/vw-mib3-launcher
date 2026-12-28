@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -47,14 +48,17 @@ class TopwayHardwareDspController(private val context: Context) {
 
         val BAND_FREQS_HZ = intArrayOf(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 
+        // Unused ROHM bands 11..16 flattened to 0 dB so factory presets never interfere
+        private val ROHM_EXTRA_BAND_FREQS_HZ = intArrayOf(63, 160, 400, 1250, 3150, 10000)
+
         // Exact channel table from com.tw.eq.a.g.open() (0b9080: 0x0101, 0x010a, 0x0112...)
         private val EQ_CHANNELS = shortArrayOf(
             0x0101, 0x010a, 0x0112, 0x0201, 0x9e00.toShort()
         )
 
         /**
-         * Exact ROHM BU32107 20-byte Q1.27 fixed-point peaking biquad filter verified from
-         * `com.tw.eq.apk` (`Lg/d/a/d;.a:(IDDI)[B`):
+         * Exact ROHM BU32107 20-byte Q1.27 fixed-point peaking biquad filter verified byte-for-byte
+         * from `com.tw.eq.apk` (`Lg/d/a/d;.a:(IDDI)[B` & `Lg/d/b/g;.a:(IDDI)[B`):
          * 5 big-endian 32-bit signed integers: `[b0, b1, b2, -a1, -a2]` scaled by `2^27`.
          */
         fun computeRohmBiquadBytes(
@@ -64,10 +68,11 @@ class TopwayHardwareDspController(private val context: Context) {
             freqHz: Int
         ): ByteArray {
             val a = 10.0.pow(gainDb / 40.0)
+            val aAbs = 10.0.pow(abs(gainDb) / 40.0)
             val w0 = 2.0 * PI * freqHz.toDouble() / sampleRate.toDouble()
             val cosW0 = cos(w0)
             val sinW0 = sin(w0)
-            val alpha = sinW0 / (2.0 * qFactor)
+            val alpha = sinW0 / (2.0 * qFactor / aAbs)
 
             val b0Raw = 1.0 + alpha * a
             val b1Raw = -2.0 * cosW0
@@ -151,11 +156,23 @@ class TopwayHardwareDspController(private val context: Context) {
     private var chipConfirmedFromMcu = false
     private var detectedChipCode: Int = -1
     private var rohmSampleRate = 48000
+    private var lastWriteRc: Int? = null
     private var lastAppliedGains: List<Float> = List(10) { 0f }
     private var lastAppliedEnabled: Boolean = false
 
     private val _dspStatus = MutableStateFlow("Detectando DSP...")
     val dspStatus: StateFlow<String> = _dspStatus.asStateFlow()
+
+    private fun refreshDspStatusLabel() {
+        if (!twUtil.isOpened) {
+            _dspStatus.value = TopwayDspChip.ANDROID_GLOBAL.displayName
+            return
+        }
+        val idPart = if (chipConfirmedFromMcu) "ID=$detectedChipCode" else "esperando ID..."
+        val ratePart = if (detectedChip == TopwayDspChip.ROHM_BU32107) " · ${rohmSampleRate / 1000}kHz" else ""
+        val txPart = lastWriteRc?.let { " · TX=$it" }.orEmpty()
+        _dspStatus.value = "${detectedChip.displayName} [$idPart$ratePart$txPart]"
+    }
 
     private val dspHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -164,6 +181,23 @@ class TopwayHardwareDspController(private val context: Context) {
                     // Exact EQChoiceActivity.b.handleMessage (0b4060): on 0x0112, query 0x010a!
                     if (twUtil.isOpened) {
                         twUtil.write(MSG_MCU_VER, 0xFF)
+                        twUtil.write(MSG_EQ, 0xFF)
+                    }
+                }
+
+                MSG_EQ -> {
+                    // Exact Lg/d/a/d (0e5ba4..0e5bac): byte[33] indicates ROHM DSP clock (0 = 44.1 kHz, !=0 = 48 kHz)
+                    val payload = msg.obj as? ByteArray
+                    if (payload != null && payload.size > 33) {
+                        val newRate = if (payload[33].toInt() == 0) 44100 else 48000
+                        if (newRate != rohmSampleRate) {
+                            rohmSampleRate = newRate
+                            Log.i(TAG, "ROHM sample rate from MCU 0x0101[33]=${payload[33]} -> $rohmSampleRate Hz")
+                            refreshDspStatusLabel()
+                            if (lastAppliedEnabled && detectedChip == TopwayDspChip.ROHM_BU32107) {
+                                apply10BandGains(lastAppliedGains, true)
+                            }
+                        }
                     }
                 }
 
@@ -187,7 +221,7 @@ class TopwayHardwareDspController(private val context: Context) {
                                 3 -> TopwayDspChip.PT2313
                                 else -> TopwayDspChip.ASP3702
                             }
-                            _dspStatus.value = "${detectedChip.displayName} [ID=$chipCode]"
+                            refreshDspStatusLabel()
                             Log.i(TAG, "Confirmed TS10 Hardware DSP from 0x010a ('$verStr'): ID=$chipCode -> $detectedChip")
                             if (lastAppliedEnabled) {
                                 apply10BandGains(lastAppliedGains, true)
@@ -218,11 +252,11 @@ class TopwayHardwareDspController(private val context: Context) {
             twUtil.write(MSG_DSP_QUERY)
             twUtil.write(MSG_MCU_VER, 0xFF)
             twUtil.write(MSG_EQ, 0xFF)
-            _dspStatus.value = "${detectedChip.displayName} (esperando ID...)"
+            refreshDspStatusLabel()
             Log.i(TAG, "Connected to Topway Hardware DSP: ${detectedChip.displayName} (EQ_SETTINGS=$eqSettingCode)")
         } else {
             detectedChip = TopwayDspChip.ANDROID_GLOBAL
-            _dspStatus.value = detectedChip.displayName
+            refreshDspStatusLabel()
             Log.i(TAG, "TWUtil unavailable; using Android global 10-band DynamicsProcessing")
         }
     }
@@ -253,14 +287,14 @@ class TopwayHardwareDspController(private val context: Context) {
 
     private fun applyToTopwayHardwareDsp(gainsDb: List<Float>) {
         try {
-            // Switch Topway EQ into Custom User mode (arg1=0, arg2=0)
-            twUtil.write(MSG_EQ, 0, 0)
-
+            var rc = 0
             when (detectedChip) {
                 TopwayDspChip.ROHM_BU32107 -> {
-                    // Exact ROHM BU32107 write verified in Lg/d/a/c;.handleMessage (0e4e78..0e4e86):
-                    // 1) write(0x0101, bandIdx(1..16), rawVal(0..28, 14=0dB), biquad20Bytes)
-                    // 2) write(0x0101, bandIdx + 16, qRaw(14 = Q 1.4))
+                    // Exact ROHM BU32107 protocol verified from com.tw.eq.apk:
+                    // 1) write(0x0101, 0, 1) selects Custom/User EQ mode (0 = OFF/bypass, 6+ = presets!)
+                    // 2) write(0x0101, bandIdx(1..16), rawVal(0..28, 14=0dB), biquad20Bytes)
+                    // 3) write(0x0101, bandIdx + 16, qRaw(14 = Q 1.4))
+                    rc = twUtil.write(MSG_EQ, 0, 1)
                     for (i in 0 until 10) {
                         val db = gainsDb[i].toDouble()
                         val rawVal = (db.roundToInt() + 14).coerceIn(0, 28)
@@ -271,15 +305,30 @@ class TopwayHardwareDspController(private val context: Context) {
                             freqHz = BAND_FREQS_HZ[i]
                         )
                         val bandIdx = i + 1
-                        twUtil.write(MSG_EQ, bandIdx, rawVal, biquad)
+                        val bandRc = twUtil.write(MSG_EQ, bandIdx, rawVal, biquad)
+                        if (bandRc != 0) rc = bandRc
+                        twUtil.write(MSG_EQ, bandIdx + 16, 14)
+                    }
+                    // Explicitly flatten unused ROHM hardware bands 11..16 to 0 dB
+                    for (j in 0 until 6) {
+                        val bandIdx = 11 + j
+                        val flatBiquad = computeRohmBiquadBytes(
+                            sampleRate = rohmSampleRate,
+                            gainDb = 0.0,
+                            qFactor = 1.4,
+                            freqHz = ROHM_EXTRA_BAND_FREQS_HZ[j]
+                        )
+                        twUtil.write(MSG_EQ, bandIdx, 14, flatBiquad)
                         twUtil.write(MSG_EQ, bandIdx + 16, 14)
                     }
                 }
 
                 TopwayDspChip.AK7604 -> {
                     // Exact AK7604 write verified in EQService.E & 04685e..04687c:
-                    // 1) write(0x0101, bandIdx(1..16), rawVal(0..240, 120=0dB), biquad30Bytes)
-                    // 2) write(0x0101, bandIdx + 16, qRaw(22 = Q 2.2))
+                    // 1) write(0x0101, 0, 1) -> Custom mode
+                    // 2) write(0x0101, bandIdx(1..16), rawVal(0..240, 120=0dB), biquad30Bytes)
+                    // 3) write(0x0101, bandIdx + 16, qRaw(22 = Q 2.2))
+                    rc = twUtil.write(MSG_EQ, 0, 1)
                     for (i in 0 until 10) {
                         val db = gainsDb[i].toDouble()
                         val rawVal = ((db * 10.0).roundToInt() + 120).coerceIn(0, 240)
@@ -290,13 +339,15 @@ class TopwayHardwareDspController(private val context: Context) {
                             freqHz = BAND_FREQS_HZ[i]
                         )
                         val bandIdx = i + 1
-                        twUtil.write(MSG_EQ, bandIdx, rawVal, biquad)
+                        val bandRc = twUtil.write(MSG_EQ, bandIdx, rawVal, biquad)
+                        if (bandRc != 0) rc = bandRc
                         twUtil.write(MSG_EQ, bandIdx + 16, 22)
                     }
                 }
 
                 TopwayDspChip.PT2313 -> {
                     // Classic 3-band hardware EQ (Low=5, Mid=6, High=7, range 0..14, center 7)
+                    rc = twUtil.write(MSG_EQ, 0, 1)
                     val low = ((gainsDb[0] + gainsDb[1] + gainsDb[2]) / 3f).roundToInt() + 7
                     val mid = ((gainsDb[4] + gainsDb[5] + gainsDb[6]) / 3f).roundToInt() + 7
                     val high = ((gainsDb[7] + gainsDb[8] + gainsDb[9]) / 3f).roundToInt() + 7
@@ -307,13 +358,16 @@ class TopwayHardwareDspController(private val context: Context) {
 
                 else -> {
                     // ASP3702 / Standard Topway multi-band EQ (center 12)
+                    rc = twUtil.write(MSG_EQ, 0, 1)
                     for (i in 0 until 10) {
                         val rawVal = (gainsDb[i].roundToInt() + 12).coerceIn(0, 24)
                         twUtil.write(MSG_EQ, i + 1, rawVal)
                     }
                 }
             }
-            Log.i(TAG, "Applied 10-band Auto-EQ to ${detectedChip.displayName} (ID=$detectedChipCode): ${gainsDb.map { "%.1f".format(it) }}")
+            lastWriteRc = rc
+            refreshDspStatusLabel()
+            Log.i(TAG, "Applied 10-band Auto-EQ to ${detectedChip.displayName} (ID=$detectedChipCode, rate=$rohmSampleRate, rc=$rc): ${gainsDb.map { "%.1f".format(it) }}")
         } catch (e: Exception) {
             Log.w(TAG, "Hardware DSP write failed, falling back to Android AudioFx: ${e.message}")
             applyToAndroidGlobalAudioFx(gainsDb, gainsDb.any { it != 0f })

@@ -197,10 +197,15 @@ class TwUtilBridge(private val tag: String) {
 
     fun write(what: Int, arg1: Int, arg2: Int, payload: Any?): Int {
         val inst = instance ?: return -1
+        val m = write4Method ?: run {
+            Log.w(tag, "TWUtil.write(int,int,int,Object) method not found")
+            return -2
+        }
         return try {
-            (write4Method?.invoke(inst, what, arg1, arg2, payload) as? Int) ?: -1
-        } catch (_: Throwable) {
-            -1
+            (m.invoke(inst, what, arg1, arg2, payload) as? Int) ?: -1
+        } catch (t: Throwable) {
+            Log.w(tag, "TWUtil.write(0x${what.toString(16)}, $arg1, $arg2, obj) failed: ${t.cause?.message ?: t.message}")
+            -3
         }
     }
 
